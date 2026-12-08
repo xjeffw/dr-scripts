@@ -9978,3 +9978,77 @@ RSpec.describe 'attack_only_while_casting' do
     end
   end
 end
+
+# ===========================================================================
+# offensive_spell_cycle
+#
+# check_offensive casts the first ready spell in cycle order and rotates the
+# cycle past it, so a spell that is not ready is skipped without the next one
+# being cast twice in a row.
+# ===========================================================================
+RSpec.describe 'SpellProcess offensive_spell_cycle' do
+  before(:each) do
+    ct_setup
+    DRStats.mana = 100
+  end
+
+  def offensive(name, skill, **extra)
+    { 'name' => name, 'abbrev' => name.upcase, 'skill' => skill, 'mana' => 5 }.merge(extra)
+  end
+
+  # min_threshold above the one mob in the room keeps a spell from being ready,
+  # as must_be_true: outside? does for Burn indoors.
+  let(:burn) { offensive('Burn', 'Targeted Magic') }
+  let(:displacement) { offensive('Partial Displacement', 'Targeted Magic', 'min_threshold' => 5) }
+  let(:dazzle) { offensive('Dazzle', 'Debilitation') }
+
+  def build_state
+    gs = GameState.allocate
+    {
+      casting: false, cast_timer: nil, is_empath: false, is_permashocked: false,
+      construct_mode: false, undead_mode: false, innocence_mode: false,
+      ignored_npcs: [], cached_npcs: ['goblin'], dancing: false, retreating: false
+    }.each { |k, v| gs.instance_variable_set(:"@#{k}", v) }
+    gs
+  end
+
+  def build_spells(cycle)
+    sp = SpellProcess.allocate
+    {
+      settings: OpenStruct.new, offensive_spells: [burn, displacement, dazzle],
+      offensive_spell_cycle: cycle, offensive_spell_mana_threshold: 0,
+      attack_only_while_casting: false, ignored_npcs: [], magic_exp_training_max_threshold: 32
+    }.each { |k, v| sp.instance_variable_set(:"@#{k}", v) }
+    sp
+  end
+
+  # Runs check_offensive once per cast and returns the spells it prepared.
+  def cast_order(spells, passes)
+    prepared = []
+    allow(spells).to receive(:prepare_spell) { |data, _gs| prepared << data['name'] }
+    gs = build_state
+    passes.times { spells.send(:check_offensive, gs) }
+    prepared
+  end
+
+  it 'alternates around a spell that is not ready instead of repeating the one after it' do
+    spells = build_spells(['Burn', 'Partial Displacement', 'Dazzle'])
+
+    expect(cast_order(spells, 6)).to eq(%w[Burn Dazzle Burn Dazzle Burn Dazzle])
+  end
+
+  it 'casts in cycle order when every spell is ready' do
+    spells = build_spells(%w[Burn Dazzle Burn])
+    spells.instance_variable_set(:@offensive_spells, [burn, dazzle])
+
+    expect(cast_order(spells, 6)).to eq(%w[Burn Dazzle Burn Burn Dazzle Burn])
+  end
+
+  it 'keeps its place when no spell in the cycle is ready' do
+    spells = build_spells(['Partial Displacement', 'Dazzle', 'Burn'])
+    spells.instance_variable_set(:@offensive_spells, [displacement])
+
+    expect(cast_order(spells, 2)).to be_empty
+    expect(spells.instance_variable_get(:@offensive_spell_cycle)).to eq(['Partial Displacement', 'Dazzle', 'Burn'])
+  end
+end

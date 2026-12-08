@@ -383,6 +383,7 @@ prioritize_offensive_spells: false
 # See combat-trainer documentation above for some attributes.
 offensive_spells:
 # offensive_spell_cycle is a list of offensive_spells names in the order you want to cast them.  Most useful if you have multiple TM or DEBIL spells to cast
+# Spells that are not ready (e.g. must_be_true is false) are skipped, and the cycle continues after the one cast.
 offensive_spell_cycle:
 # attack_only_while_casting: keep a spell going in combat and attack only while one is
 # being prepared or targeted. The next spell is prepared as soon as the last one is cast,
