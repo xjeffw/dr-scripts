@@ -916,7 +916,7 @@ RSpec.describe AttackProcess do
       action_taken: nil, can_engage?: true, use_weak_attacks?: false,
       attack_override: 'attack', melee_attack_verb: 'attack',
       engage: nil, set_dance_queue: nil, next_dance_action: 'bob',
-      next_clean_up_step: nil
+      next_clean_up_step: nil, hold_attack_for_spell?: false
     }
     double('GameState', defaults.merge(attrs))
   end
@@ -983,6 +983,29 @@ RSpec.describe AttackProcess do
       allow(gs).to receive(:loaded=)
       allow(DRC).to receive(:bput).and_return('Roundtime')
       expect(build_attack.execute(gs)).to be false
+    end
+
+    context 'when attack_only_while_casting holds the attack' do
+      it 'does not attack, and says why only once' do
+        gs = gs_double(hold_attack_for_spell?: true)
+        allow(gs).to receive(:loaded=)
+        allow(DRC).to receive(:bput).and_return('Roundtime')
+        allow(DRC).to receive(:message)
+        attack = build_attack
+
+        2.times { expect(attack.execute(gs)).to be false }
+
+        expect(DRC).not_to have_received(:bput)
+        expect(gs).not_to have_received(:action_taken)
+        expect(DRC).to have_received(:message).with(/attack_only_while_casting/).once
+      end
+
+      it 'still dances, so the hold never blocks a dance or cleanup step' do
+        gs = gs_double(dancing?: true, hold_attack_for_spell?: true)
+        allow(DRC).to receive(:bput).and_return('Roundtime')
+        build_attack.execute(gs)
+        expect(gs).to have_received(:set_dance_queue)
+      end
     end
   end
 
@@ -9700,5 +9723,258 @@ RSpec.describe TrainerProcess, '#observe' do
     allow(DRCMM).to receive(:store_telescope?)
     trainer.send(:observe)
     expect(DRCMM).to have_received(:store_telescope?).with('telescope', {})
+  end
+end
+
+# ===========================================================================
+# attack_only_while_casting
+#
+# Opt-in mode: SpellProcess prepares the next spell straight after each cast,
+# and AttackProcess holds its attack only while a spell is due but mana is
+# under its threshold. Real GameState / SpellProcess instances (allocate +
+# ivars) so the hand-off -- SpellProcess sets spell_waiting_for_mana, the
+# attack reads hold_attack_for_spell? -- is exercised on one shared state.
+# ===========================================================================
+RSpec.describe 'attack_only_while_casting' do
+  before(:each) { ct_setup }
+
+  let(:partial_displacement) do
+    { 'name' => 'Partial Displacement', 'abbrev' => 'PD', 'skill' => 'Targeted Magic', 'mana' => 12, 'prep' => 'target' }
+  end
+
+  def build_state(mode: true, **overrides)
+    gs = GameState.allocate
+    defaults = {
+      attack_only_while_casting: mode, spell_waiting_for_mana: false,
+      casting: false, cast_timer: nil, clean_up_step: nil, mob_died: false,
+      is_empath: false, is_permashocked: false, construct_mode: false,
+      undead_mode: false, innocence_mode: false,
+      ignored_npcs: [], cached_npcs: ['goblin'], dancing: false, retreating: false,
+      dance_threshold: 0, retreat_threshold: nil
+    }
+    defaults.merge(overrides).each { |k, v| gs.instance_variable_set(:"@#{k}", v) }
+    gs
+  end
+
+  def build_spells(mode: true, **overrides)
+    sp = SpellProcess.allocate
+    defaults = {
+      attack_only_while_casting: mode, settings: OpenStruct.new,
+      spell_checks: [], prioritize_offensive_spells: false,
+      training_spells: nil, offensive_spells: [partial_displacement], offensive_spell_cycle: [],
+      offensive_spell_mana_threshold: 40, training_spell_mana_threshold: 50,
+      magic_exp_training_max_threshold: 32, ignored_npcs: []
+    }
+    defaults.merge(overrides).each { |k, v| sp.instance_variable_set(:"@#{k}", v) }
+    sp
+  end
+
+  # Stand-ins for the game round trips: a prep starts casting, a cast ends it.
+  # Both clear ct-spellcast as the real methods do, so the end-of-pass
+  # check_current does not cast a second time.
+  def stub_prep_and_cast(spells)
+    allow(spells).to receive(:prepare_spell) do |_data, gs|
+      gs.casting = true
+      gs.cast_timer = Time.now
+      Flags.reset('ct-spellcast')
+    end
+    allow(spells).to receive(:cast_spell) do |gs|
+      gs.casting = false
+      gs.cast_timer = nil
+      Flags.reset('ct-spellcast')
+    end
+  end
+
+  # A spell is being prepared and the game has just said it is ready to cast.
+  def spell_ready_to_cast(state)
+    state.casting = true
+    state.cast_timer = Time.now
+    Flags['ct-spellcast'] = true
+  end
+
+  describe 'GameState#hold_attack_for_spell?' do
+    it 'holds when a spell is waiting on mana and none is being prepared' do
+      expect(build_state(spell_waiting_for_mana: true).hold_attack_for_spell?).to be true
+    end
+
+    it 'never holds with the setting off' do
+      expect(build_state(mode: false, spell_waiting_for_mana: true).hold_attack_for_spell?).to be false
+    end
+
+    it 'does not hold while a spell is being prepared' do
+      expect(build_state(spell_waiting_for_mana: true, casting: true).hold_attack_for_spell?).to be false
+    end
+
+    it 'does not hold while combat-trainer is stopping, so the kill step can finish' do
+      expect(build_state(spell_waiting_for_mana: true, clean_up_step: 'kill').hold_attack_for_spell?).to be false
+    end
+
+    it 'does not hold when no spell is waiting on mana' do
+      expect(build_state.hold_attack_for_spell?).to be false
+    end
+  end
+
+  describe 'GameState#refresh_npcs' do
+    it 're-reads the room without touching dancing or retreating' do
+      DRRoom.npcs = ['goblin']
+      gs = build_state(cached_npcs: %w[goblin goblin goblin], retreating: true, dancing: false,
+                       dance_threshold: 1, retreat_threshold: 3)
+
+      gs.refresh_npcs
+
+      expect(gs.npcs).to eq(['goblin'])
+      # SetupProcess compares retreating across ticks (was_retreating); a
+      # mid-tick change here would hide the end of the retreat from it.
+      expect(gs.retreating?).to be true
+      expect(gs.dancing?).to be false
+    end
+  end
+
+  describe 'SpellProcess#execute right after a cast' do
+    before { DRStats.mana = 100 }
+
+    it 'prepares the next spell in the same pass, before anything else acts' do
+      DRRoom.npcs = ['goblin']
+      # Retreating at the start of the tick; the cast left fewer mobs than
+      # retreat_threshold. Only SetupProcess may end the retreat, next tick.
+      gs = build_state(cached_npcs: %w[goblin goblin goblin], retreating: true, retreat_threshold: 3)
+      spells = build_spells
+      stub_prep_and_cast(spells)
+      spell_ready_to_cast(gs)
+
+      spells.execute(gs)
+
+      expect(spells).to have_received(:cast_spell).once
+      expect(spells).to have_received(:prepare_spell).with(partial_displacement, gs)
+      expect(gs.casting).to be true
+      expect(gs.retreating?).to be true
+    end
+
+    it 'does not prepare an offensive spell when the cast killed the last mob' do
+      DRRoom.npcs = []
+      gs = build_state(cached_npcs: ['goblin'])
+      spells = build_spells
+      stub_prep_and_cast(spells)
+      spell_ready_to_cast(gs)
+
+      spells.execute(gs)
+
+      expect(spells).to have_received(:cast_spell).once
+      expect(spells).not_to have_received(:prepare_spell)
+      expect(gs.casting).to be false
+      expect(gs.hold_attack_for_spell?).to be false
+    end
+
+    it 'with the setting off, waits for the next pass as before' do
+      DRRoom.npcs = ['goblin']
+      gs = build_state(mode: false)
+      spells = build_spells(mode: false)
+      stub_prep_and_cast(spells)
+      spell_ready_to_cast(gs)
+
+      spells.execute(gs)
+
+      expect(spells).to have_received(:cast_spell).once
+      expect(spells).not_to have_received(:prepare_spell)
+    end
+
+    it 'leaves a spell that is still forming alone' do
+      gs = build_state(casting: true, cast_timer: Time.now)
+      spells = build_spells
+      stub_prep_and_cast(spells)
+
+      spells.execute(gs)
+
+      expect(spells).not_to have_received(:cast_spell)
+      expect(spells).not_to have_received(:prepare_spell)
+      expect(gs.casting).to be true
+    end
+  end
+
+  describe 'waiting on mana' do
+    it 'holds the attack while an offensive spell is due but mana is short, then casts once it recovers' do
+      gs = build_state
+      spells = build_spells
+      stub_prep_and_cast(spells)
+
+      DRStats.mana = 39
+      spells.execute(gs)
+      expect(spells).not_to have_received(:prepare_spell)
+      expect(gs.hold_attack_for_spell?).to be true
+
+      DRStats.mana = 40
+      spells.execute(gs)
+      expect(spells).to have_received(:prepare_spell).with(partial_displacement, gs)
+      expect(gs.hold_attack_for_spell?).to be false
+    end
+
+    it 'does not hold when the due spell cannot be cast for another reason (no bright moon or sun)' do
+      dazzle = { 'name' => 'Dazzle', 'abbrev' => 'DAZZLE', 'skill' => 'Debilitation', 'mana' => 9,
+                 'bright_celestial_object' => true }
+      allow(DRCMM).to receive(:bright_celestial_object?).and_return(false)
+      DRStats.mana = 10
+      gs = build_state
+      spells = build_spells(offensive_spells: [dazzle])
+      stub_prep_and_cast(spells)
+
+      spells.execute(gs)
+
+      expect(spells).not_to have_received(:prepare_spell)
+      expect(gs.hold_attack_for_spell?).to be false
+    end
+
+    it 'does not hold with no mobs in the room' do
+      DRStats.mana = 10
+      gs = build_state(cached_npcs: [])
+      spells = build_spells
+      stub_prep_and_cast(spells)
+
+      spells.execute(gs)
+
+      expect(gs.hold_attack_for_spell?).to be false
+    end
+
+    it 'with the setting off, skips choosing a spell on low mana exactly as before' do
+      DRStats.mana = 10
+      gs = build_state(mode: false)
+      spells = build_spells(mode: false)
+      stub_prep_and_cast(spells)
+      allow(spells).to receive(:spell_disabled?).and_call_original
+
+      spells.execute(gs)
+
+      expect(spells).not_to have_received(:spell_disabled?)
+      expect(spells).not_to have_received(:prepare_spell)
+      expect(gs.spell_waiting_for_mana).to be false
+    end
+
+    it 'counts a due combat_spell_training spell, without starting its timer' do
+      timer = Time.now - 1
+      DRStats.mana = 45 # enough for offensive spells, short of training_spell_mana_threshold
+      gs = build_state(cached_npcs: [])
+      spells = build_spells(
+        offensive_spells: [],
+        training_spells: { 'Warding' => { 'abbrev' => 'col', 'mana' => 5 } },
+        training_cast_timer: timer, training_cyclic_timer: timer,
+        training_spells_wait: 45
+      )
+      stub_prep_and_cast(spells)
+
+      spells.execute(gs)
+
+      expect(spells).not_to have_received(:prepare_spell)
+      expect(gs.hold_attack_for_spell?).to be true
+      expect(spells.instance_variable_get(:@training_cast_timer)).to eq(timer)
+    end
+
+    it 'clears a wait left from the previous pass when this pass returns early' do
+      allow(DRC).to receive(:message)
+      gs = build_state(spell_waiting_for_mana: true)
+      spells = build_spells(osrel_need_mana: true)
+
+      spells.execute(gs)
+
+      expect(gs.hold_attack_for_spell?).to be false
+    end
   end
 end

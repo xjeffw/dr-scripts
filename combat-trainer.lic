@@ -1862,6 +1862,9 @@ class SpellProcess
     @offensive_spell_cycle = settings.offensive_spell_cycle
     echo("  @offensive_spell_cycle: #{@offensive_spell_cycle}") if $debug_mode_ct
 
+    @attack_only_while_casting = settings.attack_only_while_casting
+    echo("  @attack_only_while_casting: #{@attack_only_while_casting}") if $debug_mode_ct
+
     @magic_last_spell = nil
     @magic_last_exp = -1
 
@@ -2054,6 +2057,9 @@ class SpellProcess
   def execute(game_state)
     # check_moonwatch's answer is kept for one pass only (see moon_data_unavailable?).
     @moon_data_unavailable = nil
+    # Decided afresh by check_training/check_offensive below. Clearing it first
+    # means an early return never leaves AttackProcess holding on a stale answer.
+    game_state.spell_waiting_for_mana = false if @attack_only_while_casting
     return true if game_state.stowing?
     return false if game_state.dismiss_pet?
 
@@ -2104,7 +2110,15 @@ class SpellProcess
 
     if game_state.casting
       check_current(game_state)
-      return false
+      return false if game_state.casting || !@attack_only_while_casting
+
+      # The spell was just cast. Otherwise the next one would not be chosen
+      # until the next pass, so looting, training abilities and the attack would
+      # all act this tick with nothing prepared. The cast may have killed its
+      # target, so re-read the room first: the NPC list is from the start of the
+      # tick, and check_offensive must not prepare an offensive spell into a room
+      # whose last mob just died.
+      game_state.refresh_npcs
     end
 
     @spell_checks.each { |check| send(check, game_state) }
@@ -2472,7 +2486,10 @@ class SpellProcess
     return if @training_spells_max_threshold && game_state.npcs.length > @training_spells_max_threshold
 
     DRCA.release_cyclics if @release_cyclic_on_low_mana && DRStats.mana < @release_cyclic_threshold
-    return if DRStats.mana < @training_spell_mana_threshold
+    low_mana = DRStats.mana < @training_spell_mana_threshold
+    # Only attack_only_while_casting needs to know whether a spell is due while
+    # mana is low; otherwise skip choosing one, as before.
+    return if low_mana && !@attack_only_while_casting
 
     needs_training = ['Warding', 'Utility', 'Augmentation', 'Sorcery', 'Debilitation', 'Targeted Magic'].select do |skill|
       data = @training_spells[skill]
@@ -2493,6 +2510,11 @@ class SpellProcess
       true
     end
     DRC.message "all eligible training spells: #{needs_training}" if $debug_mode_ct
+    if low_mana
+      game_state.spell_waiting_for_mana = true unless needs_training.empty?
+      return
+    end
+
     needs_training = game_state.sort_by_rate_then_rank(needs_training).first
     return unless needs_training
 
@@ -2829,7 +2851,11 @@ class SpellProcess
     echo "Checking offensive spells:" if $debug_mode_ct
     return if game_state.casting
     return if game_state.npcs.empty?
-    return if DRStats.mana < @offensive_spell_mana_threshold
+
+    low_mana = DRStats.mana < @offensive_spell_mana_threshold
+    # Only attack_only_while_casting needs to know whether a spell is due while
+    # mana is low; otherwise skip choosing one, as before.
+    return if low_mana && !@attack_only_while_casting
 
     echo "Figuring out ready offensive spells..." if $debug_mode_ct
     ready_spells = @offensive_spells.select do |spell|
@@ -2856,6 +2882,10 @@ class SpellProcess
       true
     end
     echo "Ready Spells: #{ready_spells.to_yaml}" if $debug_mode_ct
+    if low_mana
+      game_state.spell_waiting_for_mana = true unless ready_spells.empty?
+      return
+    end
 
     data = if @offensive_spell_cycle.empty?
              skills = ready_spells.map { |spell| spell['skill'] }
@@ -4582,6 +4612,13 @@ class AttackProcess
       return false
     end
 
+    # attack_only_while_casting: a spell is due but mana is under its threshold,
+    # so wait for SpellProcess to prepare it instead of attacking without one.
+    if game_state.hold_attack_for_spell?
+      announce_attack_hold
+      return false
+    end
+
     charged_maneuver = game_state.determine_charged_maneuver
 
     game_state.reset_barb_whirlwind_flags_if_needed
@@ -4601,6 +4638,15 @@ class AttackProcess
   end
 
   private
+
+  # Said once per run, so a character standing still during a mana wait is
+  # explained without repeating the message on every wait.
+  def announce_attack_hold
+    return if @attack_hold_announced
+
+    @attack_hold_announced = true
+    DRC.message('attack_only_while_casting: holding attacks until there is enough mana to prepare a spell.')
+  end
 
   def check_face(game_state)
     return unless Flags['ct-face-what']
@@ -5448,8 +5494,8 @@ class GameState
                 :currently_whirlwinding, :dance_queue, :dancing, :danger, :focus_threshold_active, :hide_on_cast, :last_action_count, :last_exp, :last_offhand_skill,
                 :last_regalia_type, :last_weapon_skill, :loaded, :mob_died, :need_bundle,
                 :no_loot, :no_skins, :no_stab_current_mob, :no_stab_mobs, :offhand_last_exp, :parrying, :prepare_cfb, :prepare_cfw, :prepare_nr,
-                :prepare_consume, :regalia_cancel, :reset_stance, :retreating, :skip_all_weapon_max_check, :starlight_values,
-                :swap_regalia_type, :target_weapon_skill, :use_charged_maneuvers,
+                :prepare_consume, :regalia_cancel, :reset_stance, :retreating, :skip_all_weapon_max_check, :spell_waiting_for_mana,
+                :starlight_values, :swap_regalia_type, :target_weapon_skill, :use_charged_maneuvers,
                 :whirlwind_trainables, :wounds
 
   attr_reader :aim_fillers, :aim_fillers_stealth, :ambush, :backstab, :balance_regen_threshold,
@@ -5789,6 +5835,13 @@ class GameState
     @innocence_mode = settings.innocence || false
     echo("  @innocence_mode: #{@innocence_mode}") if $debug_mode_ct
 
+    @attack_only_while_casting = settings.attack_only_while_casting || false
+    echo("  @attack_only_while_casting: #{@attack_only_while_casting}") if $debug_mode_ct
+
+    # Set by SpellProcess each pass when a spell is due but mana is under its
+    # threshold; read by hold_attack_for_spell?.
+    @spell_waiting_for_mana = false
+
     extract = get_data('mobs')
 
     @import_constructs_list = settings.import_constructs_list || false
@@ -5828,6 +5881,26 @@ class GameState
 
   def cleaning_up?
     !@clean_up_step.nil?
+  end
+
+  # attack_only_while_casting: whether AttackProcess should hold its attack this
+  # tick. Only when no spell is being prepared because one is due but mana is
+  # under its threshold. Never while combat-trainer is stopping, so the kill and
+  # cleanup steps still finish.
+  def hold_attack_for_spell?
+    return false unless @attack_only_while_casting
+    return false if @casting || cleaning_up?
+
+    @spell_waiting_for_mana == true
+  end
+
+  # Re-read the room's NPCs mid-tick, e.g. after a cast that may have killed its
+  # target. Unlike update_room_npcs this leaves dancing/retreating alone:
+  # SetupProcess recomputes them at the start of each tick and compares
+  # retreating with the previous tick's value (was_retreating), so changing it
+  # here would hide the end of a retreat.
+  def refresh_npcs
+    @cached_npcs = unignored_room_npcs
   end
 
   def can_engage?

@@ -384,6 +384,16 @@ prioritize_offensive_spells: false
 offensive_spells:
 # offensive_spell_cycle is a list of offensive_spells names in the order you want to cast them.  Most useful if you have multiple TM or DEBIL spells to cast
 offensive_spell_cycle:
+# attack_only_while_casting: keep a spell going in combat and attack only while one is
+# being prepared or targeted. The next spell is prepared as soon as the last one is cast,
+# before looting, training_abilities or attacking. When an offensive_spells or
+# combat_spell_training spell is due but mana is under offensive_spell_mana_threshold /
+# training_spell_mana_threshold, attacks wait until mana recovers (training_abilities
+# still run). Attacks are not held when no spell can be cast for any other reason (no
+# moon or sun, spell disabled, offense not allowed) or while combat-trainer is stopping.
+# PercMana and App Careful are never used while a spell is prepared, so in this mode they
+# only run between spells.
+attack_only_while_casting: false
 # list of actions to take while aiming when stealth still needs to be trained
 aim_fillers_stealth:
 # some non-spell buffs. Khris/Barbarian buffs/WM pathways, etc.  See Dartellum-setup, Chuno-setup, or Evissam-setup
