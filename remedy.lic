@@ -294,22 +294,27 @@ class Remedy
     # @note code-derived (unverified): "already has something", "can only
     #   hold" and "You realize the" appear in no log. "You vigorously rub" is
     #   the catalyst reply (25:11081), never seen for a herb put.
+    # @note A vessel left holding an unfinished remedy of the same recipe
+    #   (an earlier run stopped partway) refuses the herb with "The red
+    #   flowers is not required to continue crafting the blister cream yet."
+    #   (Rakava, 2026-12-09, `put #<id> in my mortar`). Like "already has
+    #   something", it is answered by tilting the vessel out ({#put_in}).
     HERB_PUT_REPLIES = [/^You put/i,
                         /^[^"]*?already has something/i,
                         /^[^"]*?can only hold/i,
                         /^You realize the/i,
-                        /^[^"]*?You vigorously rub/i].freeze
+                        /^[^"]*?You vigorously rub/i,
+                        /^[^"]*?is not required to continue crafting/i].freeze
 
     # The reply to the first `tilt my <vessel>`, emptying a vessel that
-    # already holds something.
-    #
-    # @note code-derived (unverified): no log shows the vessel tilted (the
-    #   one logged "You grab" line, 25:22942, drags a body).
+    # already holds something: "You grab the mortar and prepare to dump it
+    # out." followed by "[Do you really want to destroy the mortar's
+    # contents?  Tilt it one more time to empty them out.]" (Rakava,
+    # 2026-12-09, an unfinished blister cream in an iron mortar).
     TILT_REPLIES = [/You grab/i].freeze
 
-    # Replies to the second `tilt my <vessel>`.
-    #
-    # @note code-derived (unverified), as {TILT_REPLIES}.
+    # Replies to the second `tilt my <vessel>`: "You grab the mortar and
+    # toss the contents away." then "Roundtime: 2 sec." (as {TILT_REPLIES}).
     TILT_AGAIN_REPLIES = [/You grab/i, /Roundtime/i].freeze
 
     # Replies to the herb put after a tilt (26:10749's wording).
@@ -2576,7 +2581,7 @@ class Remedy
       case put_herb(herb, vessel, Patterns::HERB_PUT_REPLIES)
       when 'You put', /can only hold\z/, /You vigorously rub\z/
         put_away_leftover(herb, vessel)
-      when /already has something\z/, 'You realize the'
+      when /already has something\z/, 'You realize the', /not required to continue crafting\z/
         DRC.bput("tilt my #{vessel}", *Patterns::TILT_REPLIES)
         DRC.bput("tilt my #{vessel}", *Patterns::TILT_AGAIN_REPLIES)
         put_herb(herb, vessel, Patterns::HERB_PUT_AGAIN_REPLIES)
