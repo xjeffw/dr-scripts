@@ -1636,6 +1636,11 @@ sell_loot_ignored_metals_and_stones:
   - fulginode
   - senci
   - xenomite
+# To sell every nugget and bar, whatever its metal or stone, at the gemshop from
+# the primary container (the first of `storage_containers`) and the gem pouch.
+# Keeps anything in `sell_loot_ignored_metals_and_stones` (set it to [] to sell
+# those too). Unlike `sell_loot_metals_and_stones`, needs no container setting.
+sell_loot_nuggets_and_bars: true
 # For thieves to sell their component pouch of harvested traps.
 # If set to true, you likely also want to set harvest_traps and component_container.
 sell_loot_traps: false

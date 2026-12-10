@@ -1531,6 +1531,98 @@ RSpec.describe SellLoot do
     end
   end
 
+  # =========================================================================
+  # sell_loot_nuggets_and_bars
+  # =========================================================================
+  describe '#nugget_and_bar_containers' do
+    it 'is the first storage container and the gem pouch' do
+      instance = build_instance(settings: make_settings(storage_containers: %w[backpack haversack]))
+      expect(instance.nugget_and_bar_containers).to eq(['backpack', 'soft pouch'])
+    end
+
+    it 'is only the gem pouch without storage containers' do
+      expect(build_instance.nugget_and_bar_containers).to eq(['soft pouch'])
+    end
+
+    it 'is only the primary container without a gem pouch adjective' do
+      instance = build_instance(settings: make_settings(storage_containers: ['backpack'], gem_pouch_adjective: nil))
+      expect(instance.nugget_and_bar_containers).to eq(['backpack'])
+    end
+  end
+
+  describe '#sellable_nugget_and_bar_items' do
+    it 'finds every nugget and bar, whatever its material, as "adjective noun"' do
+      allow(DRCI).to receive(:get_item_list).with('backpack')
+                                            .and_return(['huge covellite nugget', 'tiny silver nugget', 'small bronze bar',
+                                                         'nugget', 'crowbar', 'bar of soap', 'black leather sack'])
+      expect(build_instance.sellable_nugget_and_bar_items('backpack'))
+        .to eq(['covellite nugget', 'silver nugget', 'bronze bar', 'nugget'])
+    end
+
+    it 'keeps ignored items and anything sharing their phrase' do
+      instance = build_instance(settings: make_settings(sell_loot_ignored_metals_and_stones: ['kertig', 'yellow gold']))
+      allow(DRCI).to receive(:get_item_list)
+        .and_return(['small kertig nugget', 'large yellow gold nugget', 'tiny white gold nugget', 'medium zinc nugget'])
+      expect(instance.sellable_nugget_and_bar_items('backpack')).to eq(['zinc nugget'])
+    end
+
+    it 'reads the gem pouch only when it opens' do
+      stub_bput('open my soft pouch' => 'has been tied off')
+      expect(DRCI).not_to receive(:get_item_list)
+      expect(build_instance.sellable_nugget_and_bar_items('soft pouch')).to eq([])
+    end
+
+    it 'reads an open gem pouch' do
+      stub_bput('open my soft pouch' => 'That is already open')
+      allow(DRCI).to receive(:get_item_list).with('soft pouch').and_return(['tiny gold nugget', 'small green agate'])
+      expect(build_instance.sellable_nugget_and_bar_items('soft pouch')).to eq(['gold nugget'])
+    end
+
+    it 'returns an empty array (not nil) when the container is unreadable' do
+      allow(DRCI).to receive(:get_item_list).and_return(nil)
+      expect(build_instance.sellable_nugget_and_bar_items('backpack')).to eq([])
+    end
+  end
+
+  describe '#sell_nuggets_and_bars' do
+    it 'gets and sells each one to the gemshop clerk' do
+      allow(DRCI).to receive(:get_item_list).and_return(['huge covellite nugget', 'small bronze bar'])
+      expect(DRCT).to receive(:walk_to).with(200).and_return(true)
+      sells = []
+      allow(DRC).to receive(:bput) { |command, *_| sells << command; 'then hands you 770 Kronars' }
+      expect(DRCI).to receive(:get_item?).with('covellite nugget', 'backpack').ordered.and_return(true)
+      expect(DRCI).to receive(:get_item?).with('bronze bar', 'backpack').ordered.and_return(true)
+      expect(DRCI).not_to receive(:put_away_item?)
+
+      build_instance.sell_nuggets_and_bars('backpack')
+
+      expect(sells).to eq(['sell my covellite nugget to Grishna', 'sell my bronze bar to Grishna'])
+    end
+
+    it 'puts one the shop does not buy back in the container' do
+      allow(DRCI).to receive(:get_item_list).and_return(['steel pry bar'])
+      allow(DRC).to receive(:bput).and_return('')
+      allow(DRCI).to receive(:in_hands?).with('pry bar').and_return(true)
+      expect(DRCI).to receive(:put_away_item?).with('pry bar', 'backpack').and_return(true)
+
+      build_instance.sell_nuggets_and_bars('backpack')
+    end
+
+    it 'does not walk to the gemshop when there is nothing to sell' do
+      allow(DRCI).to receive(:get_item_list).and_return(['black leather sack'])
+      expect(DRCT).not_to receive(:walk_to)
+      build_instance.sell_nuggets_and_bars('backpack')
+    end
+
+    it 'counts as loot to sell in each container' do
+      instance = build_instance(settings: make_settings(sell_loot_nuggets_and_bars: true, storage_containers: ['backpack']))
+      checked = []
+      allow(instance).to receive(:has_nuggets_and_bars_to_sell?) { |c| checked << c; c == 'soft pouch' }
+      expect(instance.has_loot_to_sell?).to be true
+      expect(checked).to eq(['backpack', 'soft pouch'])
+    end
+  end
+
   describe '#walk_to_gemshop' do
     it 'walks to the configured gemshop and reports success' do
       expect(DRCT).to receive(:walk_to).with(200).and_return(true)

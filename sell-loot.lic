@@ -78,6 +78,11 @@ class SellLoot
     if has_loot_to_sell?
       sold_at_trader_room = sell_at_trader_room
 
+      # Before sell_gems, which closes the gem pouch when it is done.
+      if @settings.sell_loot_nuggets_and_bars
+        nugget_and_bar_containers.each { |container| sell_nuggets_and_bars(container) }
+      end
+
       if @settings.sell_loot_pouch && !sold_at_trader_room[:pouch]
         sell_gems("#{@settings.gem_pouch_adjective} #{@settings.gem_pouch_noun}")
       end
@@ -297,6 +302,15 @@ class SellLoot
       end
     end
 
+    if @settings.sell_loot_nuggets_and_bars
+      nugget_and_bar_containers.each do |container|
+        if has_nuggets_and_bars_to_sell?(container)
+          DRC.message("Found nuggets/bars to sell in #{container}")
+          has_loot = true
+        end
+      end
+    end
+
     if @settings.sell_loot_bundle
       @found_bundle = has_bundle_to_sell?
       if @found_bundle
@@ -416,6 +430,52 @@ class SellLoot
     !sellable_metal_and_stone_items(container).empty?
   rescue StandardError => e
     DRC.message("Error checking metals/stones in #{container}: #{e.message}")
+    false
+  end
+
+  # A nugget or bar description, capturing the "<adjective> <noun>" phrase GET
+  # takes: "covellite nugget" from "huge covellite nugget".
+  NUGGET_OR_BAR = /(?:^|\s)(?<phrase>(?:[\w'-]+ )?(?:nugget|bar))$/i
+
+  # The containers sell_loot_nuggets_and_bars empties: the primary container
+  # (the first of storage_containers) and the gem pouch.
+  #
+  # @return [Array<String>] container names, e.g. ["backpack", "soft pouch"]
+  def nugget_and_bar_containers
+    primary = normalize_containers(@settings.storage_containers).first
+    [primary, gem_pouch_command_name].compact.uniq
+  end
+
+  # Every nugget and bar in +container+, whatever its material, as the phrase
+  # to GET it by (e.g. "covellite nugget"). Unlike sellable_metal_and_stone_items
+  # this needs no material list. Anything on sell_loot_ignored_metals_and_stones
+  # stays, and so does every item that shares its phrase, so a GET can never
+  # pick up an ignored item. A gem pouch is read only when it opens (not tied
+  # off). Safe to call on an unreadable or empty container.
+  #
+  # @param container [String] the container to inspect
+  # @return [Array<String>] one phrase per item to sell; empty if none
+  def sellable_nugget_and_bar_items(container)
+    return [] if container.casecmp?(gem_pouch_command_name.to_s) && !open_gem_pouch?(container)
+
+    items = DRCI.get_item_list(container)
+    return [] if items.nil? || items.empty?
+
+    ignore_types = Array(@settings.sell_loot_ignored_metals_and_stones).map(&:to_s).reject(&:empty?)
+    ignored_regex = /\b(?:#{ignore_types.map { |type| Regexp.escape(type) }.join('|')})\b/i unless ignore_types.empty?
+
+    found = items.filter_map do |item|
+      phrase = item.strip[NUGGET_OR_BAR, :phrase]
+      [phrase.downcase, ignored_regex&.match?(item)] if phrase
+    end
+    kept = found.select(&:last).map(&:first)
+    found.reject { |phrase, ignored| ignored || kept.include?(phrase) }.map(&:first)
+  end
+
+  def has_nuggets_and_bars_to_sell?(container)
+    !sellable_nugget_and_bar_items(container).empty?
+  rescue StandardError => e
+    DRC.message("Error checking nuggets/bars in #{container}: #{e.message}")
     false
   end
 
@@ -1609,6 +1669,44 @@ class SellLoot
     items.each do |item|
       fput("get my #{item} from my #{container}")
       fput("sell my #{item} to #{clerk}")
+    end
+  end
+
+  # The gemshop's reply to a sale ("...then hands you 770 Kronars."), and the
+  # replies that end a sale without one.
+  GEMSHOP_SOLD = /^[^"]*?then hands you [\d,]+/i
+  GEMSHOP_NOT_SOLD = [
+    /^[^"]*?shakes (?:his|her) head/i,
+    /^[^"]*?not (?:a market for that|interested)/i,
+    /^What were you referring to/i,
+    /^Sell what/i
+  ].freeze
+
+  # Sells every nugget and bar in +container+ at the gemshop (see
+  # sellable_nugget_and_bar_items). One the shop will not buy goes back in.
+  #
+  # @param container [String] the container to empty
+  def sell_nuggets_and_bars(container)
+    DRC.release_invisibility
+
+    items = sellable_nugget_and_bar_items(container)
+    return if items.empty?
+    return unless walk_to_gemshop
+
+    clerk = wait_for_clerk(@hometown.dig('gemshop', 'name'))
+    return unless clerk
+
+    items.each do |item|
+      next unless DRCI.get_item?(item, container)
+
+      DRC.bput("sell my #{item} to #{clerk}", GEMSHOP_SOLD, *GEMSHOP_NOT_SOLD)
+      next unless DRCI.in_hands?(item)
+
+      unless DRCI.put_away_item?(item, container)
+        DRC.message("***STATUS*** The gemshop did not buy the #{item}, and it will not go back in your #{container}. Stopping.")
+        break
+      end
+      DRC.message("***STATUS*** The gemshop did not buy the #{item}; it is back in your #{container}.")
     end
   end
 
