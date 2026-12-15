@@ -1597,11 +1597,13 @@ class SafetyProcess
     end
     @safety_concentration_minimum = settings.safety_concentration_minimum
     @safety_escape_health_threshold = settings.safety_escape_health_threshold
+    @safety_health_minimum = settings.safety_health_minimum
     echo("  @health_threshold: #{@health_threshold}") if $debug_mode_ct
     echo("  @safety_exit_on_bleeding: #{@safety_exit_on_bleeding}") if $debug_mode_ct
     echo("  @safety_exit_when_stunned: #{@safety_exit_when_stunned}") if $debug_mode_ct
     echo("  @safety_concentration_minimum: #{@safety_concentration_minimum}") if $debug_mode_ct
     echo("  @safety_escape_health_threshold: #{@safety_escape_health_threshold}") if $debug_mode_ct
+    echo("  @safety_health_minimum: #{@safety_health_minimum}") if $debug_mode_ct
   end
 
   def execute(game_state)
@@ -1628,6 +1630,9 @@ class SafetyProcess
       # active or vitality has fallen below the floor it can no longer keep up with.
       elsif (reason = bleeding_stop_reason)
         stop_hunt(reason)
+      # Low vitality from wounds that do not bleed (or bleeds you keep hunting through).
+      elsif health_too_low?
+        stop_hunt("Vitality #{DRStats.health} below #{@safety_health_minimum}. Stopping hunt.")
       # No stop warranted: if no heal-over-time is tending the bleed, tend it via ;tendme.
       elsif tend_bleeders?
         echo('Checking for tendable bleeders...') if $debug_mode_ct
@@ -1678,6 +1683,11 @@ class SafetyProcess
 
   def concentration_too_low?
     @safety_concentration_minimum && DRStats.concentration < @safety_concentration_minimum
+  end
+
+  # safety_health_minimum: blank or 0 disables it.
+  def health_too_low?
+    @safety_health_minimum.to_i.positive? && DRStats.health < @safety_health_minimum.to_i
   end
 
   def should_vanish?

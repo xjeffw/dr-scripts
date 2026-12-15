@@ -2358,7 +2358,8 @@ RSpec.describe SafetyProcess do
       safety_exit_on_bleeding: false,
       safety_exit_when_stunned: false,
       safety_concentration_minimum: nil,
-      safety_escape_health_threshold: nil
+      safety_escape_health_threshold: nil,
+      safety_health_minimum: nil
     }
     defaults.merge(overrides).each do |k, v|
       instance.instance_variable_set(:"@#{k}", v)
@@ -2625,6 +2626,48 @@ RSpec.describe SafetyProcess do
       it 'names the low-vitality-under-heal-over-time stop distinctly' do
         run_safety_tick(stop_on_bleeding: true, bleeding: true, health: 50, active_spells: { 'Heal' => 20 })
         expect(displayed_messages).to include(a_string_matching(/vitality below 80 despite an active heal-over-time/))
+      end
+    end
+
+    describe 'safety_health_minimum' do
+      it 'stops the hunt when vitality drops below the minimum' do
+        run_safety_tick(safety_health_minimum: 50, health: 35)
+        expect_hunt_stopped
+        expect(displayed_messages).to include(a_string_matching(/Vitality 35 below 50\. Stopping hunt/))
+      end
+
+      it 'keeps hunting at the minimum' do
+        run_safety_tick(safety_health_minimum: 50, health: 50)
+        expect_hunt_continued
+      end
+
+      it 'stops for low vitality while bleeding through a heal-over-time' do
+        run_safety_tick(safety_health_minimum: 90, stop_on_bleeding: true, bleeding: true, health: 85,
+                        active_spells: { 'Heal' => 20 })
+        expect_hunt_stopped
+        expect(displayed_messages).to include(a_string_matching(/Vitality 85 below 90/))
+      end
+
+      it 'stops combat-trainer when run without hunting-buddy' do
+        $HUNTING_BUDDY = nil
+        expect { run_safety_tick(safety_health_minimum: 50, health: 35) }.not_to raise_error
+        expect($COMBAT_TRAINER).to have_received(:stop)
+      end
+
+      [nil, 0].each do |value|
+        it "is disabled when #{value.inspect}" do
+          run_safety_tick(safety_health_minimum: value, health: 5)
+          expect_hunt_continued
+        end
+      end
+
+      it 'reads the setting at construction' do
+        allow(DRC).to receive(:message)
+        settings = OpenStruct.new(health_threshold: 0, stop_hunting_if_bleeding: true, safety_health_minimum: 50)
+
+        instance = SafetyProcess.new(settings, double('EquipmentManager'))
+
+        expect(instance.instance_variable_get(:@safety_health_minimum)).to eq(50)
       end
     end
 

@@ -290,12 +290,17 @@ class HuntingBuddy
       end
 
       if @stop_hunting
-        skip_hunt("***STATUS*** Stopping all hunting because manual intervention", plan.during_actions, plan.after_actions)
+        skip_hunt("***STATUS*** Stopping all hunting because #{stop_hunting_cause_text}", plan.during_actions, plan.after_actions)
         break
       end
 
       if @stopped_for_bleeding
         stop_for_bleeding(plan.during_actions, plan.after_actions)
+        break
+      end
+
+      if low_health?
+        skip_hunt("***STATUS*** Stopping all hunting because low health: #{DRStats.health} < #{@settings.safety_health_minimum}", plan.during_actions, plan.after_actions)
         break
       end
 
@@ -877,7 +882,7 @@ class HuntingBuddy
   # ------------------------------------------------------------
 
   # Runs one hunt: starts combat-trainer and checks once a second for a
-  # reason to stop (bleeding, boxes, moons, skills, time, burgle cooldown,
+  # reason to stop (bleeding, low health, boxes, moons, skills, time, burgle cooldown,
   # familiar drag, encumbrance, manual stop or a plugin's :break), then stops
   # combat-trainer and retreats. If your health drops below health_threshold
   # it sends AVOID ALL and EXIT, logging you out. Sets hunt_stop_reason and fires before_hunt,
@@ -934,6 +939,15 @@ class HuntingBuddy
         DRC.message("***STATUS*** Stopping because bleeding")
         @stopped_for_bleeding = true
         @hunt_stop_reason = :bleeding
+        break
+      end
+      # Checked before the manual stop below: combat-trainer's own low-health stop also
+      # calls stop_hunting, and this names the real reason.
+      if low_health?
+        DRC.message("***STATUS*** Stopping because low health: #{DRStats.health} < #{@settings.safety_health_minimum}")
+        @stop_hunting = true
+        @stop_hunting_cause = :low_health
+        @hunt_stop_reason = :low_health
         break
       end
       if plan.stop_on_boxes && over_box_limit?
@@ -1024,6 +1038,25 @@ class HuntingBuddy
     pause 1 while $COMBAT_TRAINER.running || Script.running?('combat-trainer')
     fput('flag description on') if @disable_room_descriptions
     DRC.retreat
+  end
+
+  # Is vitality below safety_health_minimum? Blank or 0 disables the check.
+  #
+  # @return [Boolean]
+  def low_health?
+    minimum = @settings.safety_health_minimum.to_i
+    minimum.positive? && DRStats.health < minimum
+  end
+
+  # Why all hunting was stopped, for the status message.
+  #
+  # @return [String]
+  def stop_hunting_cause_text
+    case @stop_hunting_cause
+    when :low_health then 'low health'
+    when :too_injured then 'too injured'
+    else 'manual intervention'
+    end
   end
 
   # Ends the current hunt and skips the rest (combat-trainer and coordinator

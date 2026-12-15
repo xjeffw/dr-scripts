@@ -1265,6 +1265,51 @@ RSpec.describe HuntingBuddy do
       expect(buddy.hunt_stop_reason).to eq(:too_injured)
     end
 
+    it 'stops all hunting with :low_health when vitality drops below safety_health_minimum' do
+      buddy.instance_variable_set(:@settings, OpenStruct.new(health_threshold: 0, stop_hunting_if_bleeding: false,
+                                                             safety_health_minimum: 50))
+      allow(DRStats).to receive(:health).and_return(35)
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+      expect(buddy.hunt_stop_reason).to eq(:low_health)
+      expect(buddy.instance_variable_get(:@stop_hunting)).to be true
+      expect(DRC).to have_received(:message).with('***STATUS*** Stopping because low health: 35 < 50')
+      expect(combat_trainer.running).to be false
+    end
+
+    it 'names low health, not a manual stop, when combat-trainer stopped the hunt for it' do
+      buddy.instance_variable_set(:@settings, OpenStruct.new(health_threshold: 0, stop_hunting_if_bleeding: false,
+                                                             safety_health_minimum: 50))
+      allow(DRStats).to receive(:health).and_return(35)
+      allow(buddy).to receive(:start_script) do
+        $COMBAT_TRAINER = combat_trainer
+        buddy.stop_hunting
+      end
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+      expect(buddy.hunt_stop_reason).to eq(:low_health)
+    end
+
+    [nil, 0].each do |value|
+      it "keeps hunting at low vitality when safety_health_minimum is #{value.inspect}" do
+        buddy.instance_variable_set(:@settings, OpenStruct.new(health_threshold: 0, stop_hunting_if_bleeding: false,
+                                                               safety_health_minimum: value))
+        allow(DRStats).to receive(:health).and_return(5)
+        ticks = 0
+        register(Class.new do
+          define_method(:initialize) { |_calls| nil }
+          define_method(:hunt_tick) { |*| (ticks += 1) > 2 ? :break : nil }
+        end)
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(ticks).to eq(3)
+        expect(buddy.hunt_stop_reason).to be_nil
+      end
+    end
+
     it 'clears the previous hunt\'s reason when a plugin ends the hunt with :break' do
       register(Class.new do
         def initialize(calls) = (@calls = calls)
@@ -1817,6 +1862,30 @@ RSpec.describe HuntingBuddy do
       expect(events).not_to include([:hunt, ['b']])
       expect(events).to include([:message, '***STATUS*** Stopping all hunting because manual intervention'])
       expect(without_messages.last).to eq([:run, 'second-after', []])
+    end
+
+    it 'starts no hunt, running after, when vitality is already below safety_health_minimum' do
+      buddy.instance_variable_set(:@settings, OpenStruct.new(sell_loot_skip_bank: true, safe_room: 851, cyclic_no_release: [],
+                                                             safety_health_minimum: 50))
+      allow(DRStats).to receive(:health).and_return(35)
+
+      run_main(hunt_info, hunt_info('args' => ['b'], 'after' => ['second-after']))
+
+      expect(events).to include([:message, '***STATUS*** Stopping all hunting because low health: 35 < 50'])
+      expect(without_messages).to eq([[:run, 'wrapup', ['x']]])
+    end
+
+    it 'says low health when a hunt ended for it and the next hunt is skipped' do
+      allow(buddy).to receive(:hunt) do |plan|
+        events << [:hunt, plan.args]
+        buddy.stop_hunting
+        buddy.instance_variable_set(:@stop_hunting_cause, :low_health)
+      end
+
+      run_main(hunt_info, hunt_info('args' => ['b'], 'after' => ['second-after']))
+
+      expect(events).not_to include([:hunt, ['b']])
+      expect(events).to include([:message, '***STATUS*** Stopping all hunting because low health'])
     end
 
     it 'retreats, stops tendme and runs the next hunt\'s after scripts when a hunt ended bleeding' do

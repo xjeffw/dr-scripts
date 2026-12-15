@@ -674,6 +674,10 @@ safety_exit_when_stunned: false
 # sustain your rotation. This is the highest-priority safety check (it is evaluated before
 # the bleed/stun/Vanish exits). Default 0 disables it (concentration is never below 0).
 safety_concentration_minimum: 0
+# Minimum vitality (health %) to keep hunting. Below it combat-trainer stops, hunting-buddy
+# ends the hunt and skips its remaining hunts, and hunting-buddy will not start a hunt.
+# Unlike health_threshold, which logs you out, this only leaves the hunt. Blank or 0 disables it.
+safety_health_minimum: 50
 # Vitality (health %) floor shared by several safety exits. Leave BLANK (the default) to
 # keep current behavior; set a number to enable/raise it. When set, one value drives THREE
 # things:
