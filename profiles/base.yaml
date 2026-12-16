@@ -2292,6 +2292,9 @@ astrology_buffs:
 have_telescope: false
 telescope_storage:
 telescope_name: telescope
+# When an injury keeps the telescope from working, ;astrology runs ;safe-room force to heal.
+# true also runs ;heal-remedy after it, for wounds and scars the healer left.
+astrology_heal_remedy: false
 divination_tool:
 divination_bones_storage:
 astral_plane_training:

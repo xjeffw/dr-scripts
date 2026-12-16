@@ -702,6 +702,21 @@ RSpec.describe Astrology do
       expect(DRCMM).to receive(:get_telescope?).with('telescope', { 'container' => 'backpack' })
       astrology.get_healed
     end
+
+    it 'does not run heal-remedy when astrology_heal_remedy is unset' do
+      astrology.get_healed
+      expect(DRC).not_to have_received(:wait_for_script_to_complete).with('heal-remedy')
+    end
+
+    it 'runs heal-remedy after safe-room when astrology_heal_remedy is set' do
+      settings = default_settings.dup
+      settings.astrology_heal_remedy = true
+      astrology.instance_variable_set(:@settings, settings)
+      expect(DRC).to receive(:wait_for_script_to_complete).with('safe-room', ['force']).ordered
+      expect(DRC).to receive(:wait_for_script_to_complete).with('heal-remedy').ordered
+      expect(DRCT).to receive(:walk_to).with(1).ordered
+      astrology.get_healed
+    end
   end
 
   describe '#align_routine' do
@@ -909,6 +924,51 @@ RSpec.describe Astrology do
         result = astrology.observe_routine('Heart')
         expect(result).to be_nil
         expect(messages).to include('Astrology: Max observe retries reached. Aborting observation.')
+      end
+
+      context 'when an injured eye makes the character yelp' do
+        let(:yelp) { 'You yelp in pain as you put your eye to the telescope!' }
+        let(:astrology) do
+          build_astrology(have_telescope: true, injured_messages: constellations_data.observe_injured_messages + [yelp])
+        end
+
+        it 'heals before peering when centering yelps, then observes' do
+          centers = 0
+          allow(DRCMM).to receive(:center_telescope).with('Heart') do
+            centers += 1
+            Flags['astrology-telescope-injured'] = yelp if centers == 1
+            'You put your eye'
+          end
+          expect(astrology).to receive(:get_healed).once.ordered
+          expect(DRCMM).to receive(:peer_telescope).once.ordered.and_return(['You learned something useful'])
+          expect(astrology.observe_routine('Heart')).to eq(['You learned something useful'])
+        end
+
+        it 'heals when peering yelps, then observes' do
+          peers = 0
+          allow(DRCMM).to receive(:peer_telescope) do
+            peers += 1
+            if peers == 1
+              Flags['astrology-telescope-injured'] = yelp
+              []
+            else
+              ['You learned something useful']
+            end
+          end
+          expect(astrology).to receive(:get_healed).once
+          expect(astrology.observe_routine('Heart')).to eq(['You learned something useful'])
+        end
+
+        it 'aborts after MAX_OBSERVE_RETRIES when the yelp persists' do
+          allow(DRCMM).to receive(:center_telescope).with('Heart') do
+            Flags['astrology-telescope-injured'] = yelp
+            'You put your eye'
+          end
+          expect(astrology).to receive(:get_healed).exactly(described_class::MAX_OBSERVE_RETRIES + 1).times
+          expect(DRCMM).not_to receive(:peer_telescope)
+          expect(astrology.observe_routine('Heart')).to be_nil
+          expect(messages).to include('Astrology: Max observe retries reached. Aborting observation.')
+        end
       end
     end
   end

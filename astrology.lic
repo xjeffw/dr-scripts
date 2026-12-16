@@ -474,13 +474,15 @@ class Astrology
     end
   end
 
-  # Stores telescope, heals at safe room, walks back, and re-buffs.
+  # Stores telescope, heals at safe room (then with heal-remedy if
+  # astrology_heal_remedy is set), walks back, and re-buffs.
   #
   # @return [void]
   def get_healed
     store_telescope
     snapshot = Room.current.id
     DRC.wait_for_script_to_complete('safe-room', ['force'])
+    DRC.wait_for_script_to_complete('heal-remedy') if @settings.astrology_heal_remedy
     DRCT.walk_to(snapshot)
     do_buffs(@settings)
     get_telescope
@@ -501,6 +503,9 @@ class Astrology
 
     begin
       if @have_telescope
+        # An injured eye can answer centering with "You yelp in pain as you put your eye
+        # to the telescope!", which center_telescope takes for its "You put your eye" line.
+        Flags.add('astrology-telescope-injured', *@injured_messages)
         case DRCMM.center_telescope(body)
         when /Center what/
           get_telescope
@@ -512,9 +517,14 @@ class Astrology
           get_healed
           return observe_routine(body, depth: depth + 1)
         end
+        if Flags['astrology-telescope-injured']
+          get_healed
+          return observe_routine(body, depth: depth + 1)
+        end
+
         result = DRCMM.peer_telescope
         injuries, closed = check_telescope_result(result)
-        if injuries
+        if injuries || Flags['astrology-telescope-injured']
           get_healed
           return observe_routine(body, depth: depth + 1)
         elsif closed
@@ -734,6 +744,7 @@ end
 
 before_dying do
   Flags.delete('bad-search')
+  Flags.delete('astrology-telescope-injured')
   Flags.delete('rtr-expire')
   settings = get_settings
   telescope_storage = settings.telescope_storage

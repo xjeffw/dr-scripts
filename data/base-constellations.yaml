@@ -755,4 +755,5 @@ observe_partial_messages:
 observe_injured_messages:
   - The pain is too much
   - Your vision is too fuzzy
+  - You yelp in pain as you put your eye to the telescope
 
