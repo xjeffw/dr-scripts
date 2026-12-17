@@ -1,0 +1,222 @@
+# frozen_string_literal: true
+
+=begin
+  Documentation: https://elanthipedia.play.net/Lich_script_repository#heal-other
+
+  Empaths: take another character's wounds, then heal your own with healme.
+
+    ;heal-other <player>          take every fresh wound you can safely take
+    ;heal-other <player> scars    take their scars as well
+
+  TOUCHes the patient, starts a TRANSFER for each wound (one per body part and
+  layer, all running at once) and waits until the game reports each of them fully
+  healed. Then it runs healme to heal what you took on.
+
+  Scars are left with the patient unless you pass `scars` or know Heal Scars
+  (Heal Scars in the 'healing' waggle set or HS in empath_healing:, which is what
+  healme casts): without it healme cannot heal the scars you would take on.
+
+  A wound is left with the patient when taking it would bring your own wound of
+  that kind on that body part above MAX_SEVERITY, and no more are taken once your
+  vitality is below MIN_VITALITY.
+=end
+
+class HealOther
+  # Your own wound plus the patient's, on the same body part and layer, may
+  # reach this ("damaging"); worse ones are left with the patient.
+  MAX_SEVERITY = 7
+  # Below this vitality (%), take no more wounds.
+  MIN_VITALITY = 60
+  # Stop waiting for transfers after this long without a progress line.
+  IDLE_SECONDS = 90
+
+  TRANSFER_STARTED = /You feel the transfer beginning|already have an active transfer with/.freeze
+  TRANSFER_NOTHING = /is not wounded in that location/.freeze
+  TRANSFER_NO_LINK = /You have no empathic link with/.freeze
+  TRANSFER_NO_PATIENT = /What do you want to get|I could not find|Transfer what/.freeze
+  TRANSFER_RESPONSES = [TRANSFER_STARTED, TRANSFER_NOTHING, TRANSFER_NO_LINK, TRANSFER_NO_PATIENT].freeze
+
+  # "You sense that Xaniste's external chest wounds are better." and
+  # "... are fully healed." Only the game's own line (leading tags allowed).
+  PROGRESS = /^(?:<[^>]+>)*You sense that (?<name>\w+)'s (?<location>external|internal) (?<part>.+?) (?<type>wounds|scars) (?:is|are) (?<result>better|fully healed)/.freeze
+
+  HOOK_NAME = 'heal-other-progress'
+
+  def initialize
+    arg_definitions = [
+      [
+        { name: 'player', regex: /^[A-Za-z]+$/, description: 'Character whose wounds to take' },
+        { name: 'scars', regex: /^scars$/i, optional: true, description: 'Take their scars as well' }
+      ]
+    ]
+    args = parse_args(arg_definitions)
+    settings = get_settings
+
+    unless DRStats.empath?
+      DRC.message('heal-other: only Empaths can take wounds.')
+      exit
+    end
+
+    @patient = args.player
+    @take_scars = !args.scars.nil? || heal_scars_known?(settings)
+    @events = []
+
+    heal_patient
+    DRC.wait_for_script_to_complete('healme')
+  end
+
+  def heal_patient
+    theirs = DRCH.perceive_health_other(@patient)
+    unless theirs
+      DRC.message("heal-other: could not TOUCH #{@patient}.")
+      return
+    end
+
+    mine = DRCH.perceive_health
+    wounds = select_wounds(all_wounds(theirs), all_wounds(mine))
+    if wounds.empty?
+      echo "#{@patient} has no wounds to take."
+      return
+    end
+
+    start_progress_hook
+    pending = take_wounds(wounds)
+    wait_for_transfers(pending) unless pending.empty?
+  ensure
+    DownstreamHook.remove(HOOK_NAME)
+  end
+
+  # @return [Boolean] true if healme has Heal Scars to cast
+  def heal_scars_known?(settings)
+    waggle = settings.waggle_sets && settings.waggle_sets['healing']
+    return true if waggle && waggle.key?('Heal Scars')
+
+    (settings.empath_healing || {}).keys.any? { |abbrev| abbrev.to_s.casecmp?('hs') }
+  end
+
+  # @return [Array] every wound in a health result, flattened from its severity map
+  def all_wounds(health)
+    return [] unless health
+
+    (health['wounds'] || {}).values.flatten
+  end
+
+  # "right arm|internal|wound": a body part's layer, fresh or scar.
+  def wound_key(wound)
+    "#{wound.body_part.downcase}|#{wound.internal? ? 'internal' : 'external'}|#{wound.scar? ? 'scar' : 'wound'}"
+  end
+
+  # The patient's wounds that can be taken, most severe first, each with a
+  # note of why others were left.
+  def select_wounds(theirs, mine)
+    own = mine.each_with_object(Hash.new(0)) { |wound, severity| severity[wound_key(wound)] += wound.severity.to_i }
+    taken = []
+    theirs.sort_by { |wound| -wound.severity.to_i }.each do |wound|
+      if wound.scar? && !@take_scars
+        echo "Leaving #{describe(wound)}: no Heal Scars to heal it (pass `scars` to take it anyway)."
+      elsif own[wound_key(wound)] + wound.severity.to_i > MAX_SEVERITY
+        echo "Leaving #{describe(wound)}: with yours it would be worse than #{MAX_SEVERITY}."
+      else
+        taken << wound
+      end
+    end
+    taken
+  end
+
+  def describe(wound)
+    "the #{wound.internal? ? 'internal' : 'external'} #{wound.scar? ? 'scar' : 'wound'} on the #{wound.body_part} (#{wound.severity})"
+  end
+
+  # TRANSFER <patient> <part> [INTERNAL] [SCAR]: the game takes external fresh
+  # wounds unless told otherwise.
+  def transfer_command(wound)
+    words = ['transfer', @patient, wound.body_part.downcase]
+    words << 'internal' if wound.internal?
+    words << 'scar' if wound.scar?
+    words.join(' ')
+  end
+
+  # Starts a transfer for each wound. Returns the keys of the transfers started.
+  def take_wounds(wounds)
+    pending = []
+    wounds.each do |wound|
+      if DRStats.health < MIN_VITALITY
+        echo "Your vitality is #{DRStats.health}%, taking no more wounds."
+        break
+      end
+
+      case transfer(wound)
+      when :started
+        pending << wound_key(wound)
+      when :gone
+        DRC.message("heal-other: #{@patient} is no longer here.")
+        break
+      end
+    end
+    pending
+  end
+
+  # @return [Symbol] :started, :nothing, :gone or :failed
+  def transfer(wound, retouched = false)
+    command = transfer_command(wound)
+    case DRC.bput(command, *TRANSFER_RESPONSES)
+    when TRANSFER_STARTED
+      :started
+    when TRANSFER_NOTHING
+      :nothing
+    when TRANSFER_NO_PATIENT
+      :gone
+    when TRANSFER_NO_LINK
+      return :failed if retouched
+      return :gone unless DRCH.perceive_health_other(@patient)
+
+      transfer(wound, true)
+    else
+      DRC.message("heal-other: no reply to #{command}, leaving that wound.")
+      :failed
+    end
+  end
+
+  def start_progress_hook
+    @events.clear
+    DownstreamHook.add(HOOK_NAME, proc { |line|
+      record_progress(line)
+      line
+    })
+  end
+
+  def record_progress(line)
+    match = PROGRESS.match(line.to_s)
+    return unless match
+    return unless match[:name].downcase.start_with?(@patient.downcase)
+
+    key = "#{match[:part].downcase}|#{match[:location]}|#{match[:type].delete_suffix('s')}"
+    @events << [key, match[:result] == 'fully healed']
+  end
+
+  # Waits until every started transfer is reported fully healed, or nothing
+  # has progressed for IDLE_SECONDS.
+  def wait_for_transfers(pending)
+    pending = pending.dup
+    echo "Waiting for #{pending.size} transfer(s) from #{@patient}."
+    last_progress = Time.now
+    until pending.empty?
+      pause 1
+      until @events.empty?
+        key, done = @events.shift
+        last_progress = Time.now
+        pending.delete(key) if done
+      end
+      next if Time.now - last_progress < IDLE_SECONDS
+
+      echo "No transfer progress for #{IDLE_SECONDS} seconds, still waiting on: #{pending.join(', ')}. Moving on."
+      break
+    end
+  end
+end
+
+before_dying do
+  DownstreamHook.remove(HealOther::HOOK_NAME)
+end
+
+HealOther.new
