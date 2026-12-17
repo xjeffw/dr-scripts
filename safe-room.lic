@@ -377,6 +377,8 @@ class SafeRoom
     elsif DRRoom.pcs.include?(empath['name'])
       return true unless need_healing? || @force_healing
 
+      # sit: the empath can only TEND (bandage) a character who isn't standing.
+      fput('sit') if empath['sit']
       if empath['start_heal_action']
         fput(empath['start_heal_action'])
       else
@@ -391,6 +393,7 @@ class SafeRoom
         break unless need_healing?
       end
       Flags.delete('doneheal')
+      DRC.fix_standing if empath['sit']
     else
       return false
     end

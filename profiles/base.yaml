@@ -793,11 +793,14 @@ safe_room_empath:
 #                        the game (FIND) if they are logged in; when they are not there,
 #                        go on (no vela'tohr plants in their room)
 #   wait_seconds: 600    how long to wait for them to whisper "Done!" (default 120)
+#   sit: true            sit while waiting, so they can TEND your bleeders (heal-other's
+#                        heal_other_tend_bleeders): a standing character can't be tended
 # safe_room_empaths:
 #   - name: Ashwindt
 #     id: 6870
 #     look_in_room: true
 #     wait_seconds: 600
+#     sit: true
 safe_room_empaths:
 
 # override the npc healer to use from hometown
@@ -1789,6 +1792,16 @@ healme:
   # and may reduce your overall time to heal by cutting out those roundtimes.
   # Default is 3.
   max_wounds_to_heal_between_perceives: 3
+  # Tend every bleeder before healing it, most severe first, to train First Aid
+  # (each tend teaches for a few minutes). Not while vitality is low: healing
+  # comes first then. Default is false: bleeders are healed and at most
+  # max_wounds_to_tend_while_prep_spells are tended while a spell is prepared.
+  tend_bleeders_first: false
+  # Also tend external bleeders above your First Aid skill for their bleed rate
+  # (about 30 ranks for slight, 40 light, 50 moderate). Such a tend may fail, with
+  # roundtime; a failed body part is not tried again while healme runs.
+  # Default is false.
+  tend_beyond_skill: false
 
 # Uses a scoring based system to determine when to go get healed after combat, 0 means always. 10 is 10 minor abraisions or 5 tiny scratches, etc
 # Run ;en echo DRCH.check_health to see your current wound value
@@ -1802,6 +1815,10 @@ empath_npc_healer_fallback: false
 # when they come into it or whisper "heal" (safe-room does, with you in safe_room_empaths).
 heal_other_room:
 heal_other_patients: []
+# Tend the patient's bleeding wounds (TEND <patient> <part>, which trains First Aid) before
+# taking them. A tend beyond your skill fails, with roundtime for you both; each body part
+# is tried once a visit. The patient must not be standing (safe_room_empaths' sit: true).
+heal_other_tend_bleeders: false
 
 # https://elanthipedia.play.net/Lich_script_repository#restock
 restock:

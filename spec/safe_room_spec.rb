@@ -472,6 +472,34 @@ RSpec.describe SafeRoom do
       end
     end
 
+    context 'with sit' do
+      before do
+        DRRoom.pcs = ['Healer']
+        DRRoom.room_objs = []
+      end
+
+      it 'sits before asking, so the empath can tend, and stands after the wait' do
+        instance = build_instance
+        allow(instance).to receive(:need_healing?).and_return(true, false, false)
+
+        instance.send(:use_pc_empath?, empath.merge('sit' => true))
+
+        sent = drain_sent_messages
+        expect(sent.index('sit')).to be < sent.index('whisper Healer heal')
+        expect(DRC).to have_received(:fix_standing)
+      end
+
+      it 'stays standing without it' do
+        instance = build_instance
+        allow(instance).to receive(:need_healing?).and_return(true, false, false)
+
+        instance.send(:use_pc_empath?, empath)
+
+        expect(drain_sent_messages).not_to include('sit')
+        expect(DRC).not_to have_received(:fix_standing)
+      end
+    end
+
     context 'with look_in_room' do
       let(:empath) { { 'name' => 'Healer', 'id' => 123, 'look_in_room' => true } }
 

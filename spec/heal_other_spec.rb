@@ -220,6 +220,131 @@ RSpec.describe HealOther do
     end
   end
 
+  describe 'tending the patient' do
+    let(:sent) { [] }
+
+    def build_tending
+      healer = build
+      healer.instance_variable_set(:@tend_bleeders, true)
+      healer.instance_variable_set(:@tend_tried, [])
+      healer.instance_variable_set(:@settings, OpenStruct.new(worn_trashcan: nil, worn_trashcan_verb: nil))
+      healer
+    end
+
+    # Answers each command with the reply listed for it; others get no reply.
+    def replies(map)
+      allow(DRC).to receive(:bput) do |command, *_patterns|
+        sent << command
+        map.fetch(command, '')
+      end
+    end
+
+    describe '#tend' do
+      it 'tells a body part that is not bleeding from a tended one' do
+        replies('tend Xaniste chest' => 'That area is not bleeding.')
+        expect(build_tending.tend('chest')).to eq(:nothing)
+      end
+
+      it 'is :tended when the game binds the wound' do
+        replies('tend Xaniste chest' => 'You work carefully at tending the wound on Xaniste\'s chest.')
+        expect(build_tending.tend('chest')).to eq(:tended)
+      end
+
+      it 'is :failed when the wound is beyond your skill' do
+        replies('tend Xaniste chest' => 'You carelessly attempt to tend the wound.')
+        expect(build_tending.tend('chest')).to eq(:failed)
+      end
+
+      it 'is :no_reply when no known line comes back' do
+        replies({})
+        expect(build_tending.tend('chest')).to eq(:no_reply)
+      end
+
+      it 'throws away an item it pulled out while it is in hand, then tends again' do
+        lines = ['You carefully remove a bolt from Xaniste\'s chest.', 'You work carefully at binding the wound.']
+        allow(DRC).to receive(:bput) { lines.shift }
+        allow(DRCI).to receive(:in_hands?).with('bolt').and_return(true)
+        allow(DRCI).to receive(:dispose_trash)
+
+        expect(build_tending.tend('chest')).to eq(:tended)
+        expect(DRCI).to have_received(:dispose_trash).with('bolt', nil, nil)
+      end
+    end
+
+    describe '#tend_patient' do
+      let(:theirs) do
+        { 'wounds' => {
+          3 => [wound('chest', 3), wound('chest', 3, internal: true)],
+          2 => [wound('right arm', 2), wound('left leg', 2, scar: true), wound('back', 2, internal: true), wound('skin', 2)]
+        } }
+      end
+
+      it 'tries each body part with a fresh external wound once, skipping the skin' do
+        replies('tend Xaniste chest' => 'You work carefully at tending.', 'tend Xaniste right arm' => 'That area is not bleeding.')
+        healer = build_tending
+
+        healer.tend_patient(theirs)
+        healer.tend_patient(theirs)
+
+        expect(sent).to eq(['tend Xaniste chest', 'tend Xaniste right arm'])
+      end
+
+      it 'goes on to the next body part after a failed tend' do
+        replies('tend Xaniste chest' => 'You foolishly attempt to tend it.', 'tend Xaniste right arm' => 'That area is not bleeding.')
+
+        build_tending.tend_patient(theirs)
+
+        expect(sent).to eq(['tend Xaniste chest', 'tend Xaniste right arm'])
+      end
+
+      it 'stops tending the patient this visit after a reply it does not know' do
+        replies({})
+        allow(DRC).to receive(:message)
+        healer = build_tending
+
+        healer.tend_patient(theirs)
+        healer.tend_patient(theirs)
+
+        expect(sent).to eq(['tend Xaniste chest'])
+      end
+    end
+
+    describe '#heal_patient' do
+      it 'tends before taking the wounds' do
+        healer = build_tending
+        allow(DRCH).to receive(:perceive_health_other).and_return({ 'wounds' => { 2 => [wound('chest', 2)] } })
+        allow(DRCH).to receive(:perceive_health).and_return({ 'wounds' => {} })
+        replies('tend Xaniste chest' => 'You work carefully at tending.', 'transfer Xaniste chest' => 'You feel the transfer beginning')
+        allow(healer).to receive(:wait_for_transfers)
+
+        expect(healer.heal_patient).to be true
+        expect(sent).to eq(['tend Xaniste chest', 'transfer Xaniste chest'])
+      end
+
+      it 'does not tend without heal_other_tend_bleeders' do
+        healer = build
+        allow(DRCH).to receive(:perceive_health_other).and_return({ 'wounds' => { 2 => [wound('chest', 2)] } })
+        allow(DRCH).to receive(:perceive_health).and_return({ 'wounds' => {} })
+        replies('transfer Xaniste chest' => 'You feel the transfer beginning')
+        allow(healer).to receive(:wait_for_transfers)
+
+        healer.heal_patient
+
+        expect(sent).to eq(['transfer Xaniste chest'])
+      end
+    end
+
+    it 'tries every body part again on the next visit' do
+      DRRoom.pcs = []
+      healer = build_waiting
+      healer.instance_variable_set(:@tend_tried, ['chest'])
+
+      healer.serve('Xaniste')
+
+      expect(healer.instance_variable_get(:@tend_tried)).to be_empty
+    end
+  end
+
   describe '#record_request' do
     it 'queues a listed patient who whispers heal' do
       healer = build_waiting

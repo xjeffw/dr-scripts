@@ -29,6 +29,12 @@ class HealMe
     @max_wounds_to_heal_between_perceives = (@settings['healme']['max_wounds_to_heal_between_perceives'] || 3).to_i
     echo "max_wounds_to_heal_between_perceives = #{@max_wounds_to_heal_between_perceives}" if $debug_mode_healme
 
+    @tend_bleeders_first = @settings['healme']['tend_bleeders_first'] || false
+    echo "tend_bleeders_first = #{@tend_bleeders_first}" if $debug_mode_healme
+
+    @tend_beyond_skill = @settings['healme']['tend_beyond_skill'] || false
+    echo "tend_beyond_skill = #{@tend_beyond_skill}" if $debug_mode_healme
+
     @health_data = {}
     @warned_no_spell = {}
     @spells = load_healing_waggle_set
@@ -182,6 +188,7 @@ class HealMe
       # This continues until no more bleeders and then it begins to triage the next wound types.
       # This ensures minor scratches aren't attended to before bleeders, lodged items, parasites, etc.
       if @health_data['bleeders'].length > 0
+        tend_bleeders(@health_data['bleeders']) if @tend_bleeders_first
         heal_wounds(@health_data['bleeders'], @max_wounds_to_heal_between_perceives)
       elsif @health_data['lodged'].length > 0
         tend_wounds(@health_data['lodged'], @max_wounds_to_heal_between_perceives)
@@ -226,7 +233,7 @@ class HealMe
   # Designed to be called frequently so that low vitality
   # and bleeding can be addressed immediately.
   def attend_vitals
-    heal_vitality if DRStats.health < [50, @settings.health_threshold].max
+    heal_vitality if vitality_low?
     stop_bleeding if bleeding?
     if use_heal_over_time_spells?
       cast_regenerate if @spells['Regenerate']
@@ -423,11 +430,31 @@ class HealMe
     end
   end
 
+  # Below this vitality, heal_vitality casts Vitality Healing at once.
+  def vitality_low?
+    DRStats.health < [50, @settings.health_threshold].max
+  end
+
+  # tend_bleeders_first: tends every bleeder it may, most severe first, before
+  # the bleeders are healed. Each tend teaches First Aid for a few minutes,
+  # healed or not. Stops while vitality is low, so healing comes first then.
+  def tend_bleeders(bleeders_by_severity)
+    get_wounds_in_priority_order(bleeders_by_severity).each do |wound|
+      break if vitality_low?
+
+      tend_wound(wound)
+    end
+  end
+
   # For tending bleeders, dislodging ammo, or removing parasites.
+  # A failed tend (beyond your skill) is not tried again on that body part
+  # while the script runs: each failure costs roundtime.
   def tend_wound(wound)
     if wound_tendable?(wound)
       echo "Tending wound: #{wound.inspect}" if $debug_mode_healme
-      @tended_wounds[wound.body_part] = DRCH.bind_wound(wound.body_part)
+      tended = DRCH.bind_wound(wound.body_part)
+      @tended_wounds[wound.body_part] = tended
+      failed_tends[wound.body_part] = true unless tended
     else
       echo "Wound doesn't meet criteria to be tended: #{wound.inspect}" if $debug_mode_healme
     end
@@ -441,12 +468,18 @@ class HealMe
     wound_is_tended
   end
 
+  # Body parts whose tend failed during this run.
+  def failed_tends
+    @failed_tends ||= {}
+  end
+
   # Is the bleeder tendable?
   # As in, it's currently bleeding and we're not aware of having
-  # recently tended it, and we're likely skilled to tend it.
+  # recently tended it or failed to, and we're likely skilled to tend it
+  # (or tend_beyond_skill is set).
   def wound_tendable?(wound)
-    wound_is_tended = wound_tended?(wound)
-    tendable = !wound_is_tended && wound.tendable?
+    wound_is_tended = wound_tended?(wound) || failed_tends[wound.body_part]
+    tendable = !wound_is_tended && (wound.tendable? || (@tend_beyond_skill && tendable_beyond_skill?(wound)))
     if $debug_mode_healme
       echo "wound = #{wound.inspect}"
       echo "wound_needs_tending? #{!wound_is_tended}"
@@ -455,6 +488,13 @@ class HealMe
       echo "wound_tendable? #{tendable}"
     end
     tendable
+  end
+
+  # An external bleeder that Wound#tendable? turns down only because First Aid is
+  # below the ranks its bleed rate needs (30 for slight). Internal bleeding needs
+  # hundreds of ranks and the skin can't be tended, so those are left alone.
+  def tendable_beyond_skill?(wound)
+    wound.bleeding? && !wound.internal? && wound.body_part !~ /skin/ && wound.bleeding_rate !~ /tended|clotted/
   end
 
   # If the spell is configured in your 'healing' waggle set then casts it.

@@ -244,6 +244,119 @@ describe 'healme.lic' do
     end
   end
 
+  # tend_bleeders_first tends each bleeder (training First Aid) before healing it;
+  # tend_beyond_skill also tries bleeders above the First Aid skill DRCH asks for.
+  describe 'tending bleeders first' do
+    let(:calls) { [] }
+    let(:perceives) { [] }
+
+    def bleeder(body_part, internal: false, tendable: false)
+      OpenStruct.new(body_part: body_part, severity: 3, bleeding_rate: 'slight', bleeding?: true,
+                     internal?: internal, scar?: false, tendable?: tendable,
+                     location: internal ? 'internal' : 'external', type: 'wound')
+    end
+
+    def health(bleeders)
+      { 'wounds' => {}, 'bleeders' => bleeders.group_by(&:severity), 'parasites' => {},
+        'lodged' => {}, 'poisoned' => false, 'diseased' => false }
+    end
+
+    def perceive_returns(*bleeder_lists)
+      allow(DRCH).to receive(:perceive_health) do
+        perceives << true
+        raise 'heal_self kept perceiving' if perceives.length > bleeder_lists.length
+
+        health(bleeder_lists[perceives.length - 1])
+      end
+    end
+
+    def settings(tend_first: true, beyond_skill: false)
+      healme.instance_variable_set(:@tend_bleeders_first, tend_first)
+      healme.instance_variable_set(:@tend_beyond_skill, beyond_skill)
+    end
+
+    before do
+      DRStats.health = 100
+      healme.instance_variable_set(:@settings, OpenStruct.new(health_threshold: 0))
+      healme.instance_variable_set(:@spells, { 'Heal Wounds' => {} })
+      healme.instance_variable_set(:@warned_no_spell, {})
+      healme.instance_variable_set(:@wound_severity_threshold, 0)
+      healme.instance_variable_set(:@body_parts_not_to_heal, [])
+      healme.instance_variable_set(:@max_wounds_to_heal_between_perceives, 3)
+      allow(healme).to receive(:heal_wound) { |wound| calls << [:heal, wound.body_part] }
+      allow(DRCH).to receive(:bind_wound) do |part|
+        calls << [:tend, part]
+        true
+      end
+    end
+
+    it 'tends a bleeder before healing it' do
+      settings
+      perceive_returns([bleeder('right arm', tendable: true)], [])
+
+      healme.heal_self
+
+      expect(calls).to eq([[:tend, 'right arm'], [:heal, 'right arm']])
+    end
+
+    it 'only heals the bleeder without tend_bleeders_first' do
+      settings(tend_first: false)
+      perceive_returns([bleeder('right arm', tendable: true)], [])
+
+      healme.heal_self
+
+      expect(calls).to eq([[:heal, 'right arm']])
+    end
+
+    it 'leaves a bleeder beyond its First Aid skill without tend_beyond_skill' do
+      settings
+      perceive_returns([bleeder('right arm')], [])
+
+      healme.heal_self
+
+      expect(calls).to eq([[:heal, 'right arm']])
+    end
+
+    it 'tends a bleeder beyond its First Aid skill with tend_beyond_skill' do
+      settings(beyond_skill: true)
+      perceive_returns([bleeder('right arm')], [])
+
+      healme.heal_self
+
+      expect(calls).to eq([[:tend, 'right arm'], [:heal, 'right arm']])
+    end
+
+    it 'does not try a failed tend again' do
+      settings(beyond_skill: true)
+      allow(DRCH).to receive(:bind_wound) do |part|
+        calls << [:tend, part]
+        false
+      end
+      perceive_returns([bleeder('right arm')], [bleeder('right arm')], [])
+
+      healme.heal_self
+
+      expect(calls).to eq([[:tend, 'right arm'], [:heal, 'right arm'], [:heal, 'right arm']])
+    end
+
+    it 'leaves internal bleeding and the skin to the spells, even beyond skill' do
+      settings(beyond_skill: true)
+
+      healme.tend_bleeders({ 3 => [bleeder('chest', internal: true), bleeder('skin')] })
+
+      expect(calls).to be_empty
+    end
+
+    it 'does not tend while vitality is low' do
+      settings
+      DRStats.health = 40
+
+      healme.tend_bleeders({ 3 => [bleeder('right arm', tendable: true)] })
+
+      expect(calls).to be_empty
+    end
+  end
+
   # The hook clears @poisoned when the flushed flag is set, so the next
   # attend_vitals does not cast Flush Poisons again before a perceive.
   describe 'poison flushed' do

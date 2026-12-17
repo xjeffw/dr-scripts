@@ -31,6 +31,15 @@
   A wound is left with the patient when taking it would bring your own wound of
   that kind on that body part above MAX_SEVERITY, and no more are taken once your
   vitality is below MIN_VITALITY.
+
+  With heal_other_tend_bleeders: true it first TENDs the patient's bleeding
+  wounds, which trains First Aid, then takes them. TOUCH does not say what
+  bleeds, so it tries each body part with a fresh external wound once a visit;
+  the game says at once when one is not bleeding. A tend beyond your skill
+  fails, with roundtime for you both. healme's tend_bleeders_first does the
+  same for the wounds you take on.
+
+    heal_other_tend_bleeders: true
 =end
 
 class HealOther
@@ -43,6 +52,11 @@ class HealOther
   IDLE_SECONDS = 90
   # `wait`: rounds of taking wounds and healing your own per patient visit.
   MAX_ROUNDS = 3
+
+  # Tries at each dislodged item, then counts the wound as tended.
+  MAX_DISLODGES = 2
+  # Matched before DRCH::TEND_SUCCESS_PATTERNS, which include these lines.
+  TEND_NOTHING = /That area is not bleeding|That area has already been tended to/.freeze
 
   TRANSFER_STARTED = /You feel the transfer beginning|already have an active transfer with/.freeze
   TRANSFER_NOTHING = /is not wounded in that location/.freeze
@@ -75,6 +89,7 @@ class HealOther
     ]
     args = parse_args(arg_definitions)
     settings = get_settings
+    @settings = settings
 
     unless DRStats.empath?
       DRC.message('heal-other: only Empaths can take wounds.')
@@ -82,6 +97,8 @@ class HealOther
     end
 
     @take_scars = !args.scars.nil? || heal_scars_known?(settings)
+    @tend_bleeders = settings.heal_other_tend_bleeders ? true : false
+    @tend_tried = []
     @events = []
 
     if args.wait
@@ -101,6 +118,8 @@ class HealOther
       DRC.message("heal-other: could not TOUCH #{@patient}.")
       return false
     end
+
+    tend_patient(theirs) if @tend_bleeders
 
     mine = DRCH.perceive_health
     wounds = select_wounds(all_wounds(theirs), all_wounds(mine))
@@ -182,6 +201,7 @@ class HealOther
   def serve(name)
     @serving = name
     @patient = name
+    @tend_tried = []
     took = false
     MAX_ROUNDS.times do
       break unless DRRoom.pcs.any? { |pc| pc.casecmp?(name) }
@@ -194,6 +214,62 @@ class HealOther
     DRC.bput("whisper #{name} Done!", *WHISPER_RESPONSES) if took || asked
   ensure
     @serving = nil
+  end
+
+  # Tends the patient's bleeding body parts, each tried once a visit. TOUCH
+  # does not show bleeding, so every body part with a fresh external wound is
+  # tried; the skin can't be tended and internal bleeding needs hundreds of
+  # ranks of First Aid.
+  def tend_patient(theirs)
+    parts = all_wounds(theirs)
+            .reject { |wound| wound.scar? || wound.internal? }
+            .map { |wound| wound.body_part.downcase }
+            .uniq
+            .reject { |part| part == 'skin' || @tend_tried.include?(part) }
+    parts.each do |part|
+      @tend_tried << part
+      case tend(part)
+      when :tended
+        echo "Tended #{@patient}'s #{part}."
+      when :failed
+        echo "Could not tend #{@patient}'s #{part}."
+      when :no_reply
+        DRC.message("heal-other: no known reply to TEND #{@patient} #{part}, not tending #{@patient} again this visit.")
+        @tend_tried.concat(parts)
+        break
+      end
+    end
+  end
+
+  # @return [Symbol] :tended, :nothing (not bleeding or already tended),
+  #   :failed or :no_reply
+  def tend(part, dislodged = 0)
+    result = DRC.bput("tend #{@patient} #{part}", { 'timeout' => 10 }, TEND_NOTHING,
+                      *DRCH::TEND_SUCCESS_PATTERNS, *DRCH::TEND_FAILURE_PATTERNS, *DRCH::TEND_DISLODGE_PATTERNS)
+    waitrt?
+    case result
+    when TEND_NOTHING
+      :nothing
+    when *DRCH::TEND_FAILURE_PATTERNS
+      :failed
+    when *DRCH::TEND_DISLODGE_PATTERNS
+      drop_dislodged(result)
+      dislodged < MAX_DISLODGES ? tend(part, dislodged + 1) : :tended
+    when *DRCH::TEND_SUCCESS_PATTERNS
+      :tended
+    else
+      :no_reply
+    end
+  end
+
+  # Throws away an item a tend pulled out, only while it is in your hand (as
+  # DRCH.bind_wound does): otherwise a same-named item could be taken from a
+  # container and thrown away instead.
+  def drop_dislodged(line)
+    match = line.match(/^You \w+ remove (?:a|the|some) (?<item>.+) from/)
+    return unless match && DRCI.in_hands?(match[:item])
+
+    DRCI.dispose_trash(match[:item], @settings.worn_trashcan, @settings.worn_trashcan_verb)
   end
 
   # @return [Boolean] true if healme has Heal Scars to cast
