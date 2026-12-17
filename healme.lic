@@ -30,6 +30,7 @@ class HealMe
     echo "max_wounds_to_heal_between_perceives = #{@max_wounds_to_heal_between_perceives}" if $debug_mode_healme
 
     @health_data = {}
+    @warned_no_spell = {}
     @spells = load_healing_waggle_set
     @cast_spell_lambda = build_cast_spell_lambda
 
@@ -199,6 +200,8 @@ class HealMe
     health_data = DRCH.perceive_health
     remove_wounds_to_keep(health_data['wounds'])
     remove_wounds_to_keep(health_data['bleeders'])
+    remove_unhealable_wounds(health_data['wounds'])
+    remove_unhealable_wounds(health_data['bleeders'])
     health_data
   end
 
@@ -272,6 +275,28 @@ class HealMe
       echo "---"
     end
     should_keep_wound
+  end
+
+  # Removes the wounds that no configured spell heals, such as scars
+  # without Heal Scars, and warns about them once.
+  # Left in, each of them only warned, yet counted towards
+  # max_wounds_to_heal_between_perceives and kept the healing loop going:
+  # healable wounds ranked behind them were never healed, and the script
+  # perceived your health forever.
+  # This modifies the map directly.
+  def remove_unhealable_wounds(wounds_map)
+    wounds_map.each do |_severity, wounds|
+      wounds.reject! do |wound|
+        spell_name = get_spell_name_for_wound(wound)
+        next false if @spells[spell_name]
+
+        echo "Can't heal without #{spell_name}: #{wound.inspect}" if $debug_mode_healme
+        warn_no_spell(spell_name, "Leaving your #{wound.type}s as they are.")
+        true
+      end
+    end
+    wounds_map.select! { |_severity, wounds| wounds.length > 0 }
+    wounds_map
   end
 
   # Is the wound's severity greater than the threshold to keep?
@@ -453,7 +478,12 @@ class HealMe
     end
   end
 
+  # Warns once per spell: the healing loop comes back to
+  # the same wounds and vitality after every perceive.
   def warn_no_spell(spell_name, message = nil)
+    return if @warned_no_spell[spell_name]
+
+    @warned_no_spell[spell_name] = true
     DRC.message(message) if message
     DRC.message("The spell '#{spell_name}' is neither configured in the 'healing' waggle set nor 'empath_healing:' setting")
     DRC.message("You may need to seek the help from another healer or remedy")

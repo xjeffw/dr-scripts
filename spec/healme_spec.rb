@@ -170,6 +170,80 @@ describe 'healme.lic' do
     end
   end
 
+  # An Empath with Heal Wounds but not Heal Scars yet. Scars used to stay in
+  # the wounds to heal: each one only warned, but counted towards
+  # max_wounds_to_heal_between_perceives, so wounds ranked behind three scars
+  # were never healed and heal_self perceived health forever.
+  describe 'wounds no configured spell heals' do
+    let(:messages) { [] }
+    let(:healed) { [] }
+    let(:perceives) { [] }
+
+    def wound(body_part, severity, scar: false, internal: false)
+      OpenStruct.new(body_part: body_part, severity: severity, scar?: scar, internal?: internal,
+                     location: internal ? 'internal' : 'external', type: scar ? 'scar' : 'wound',
+                     bleeding_rate: nil)
+    end
+
+    def health(wounds)
+      { 'wounds' => wounds.group_by(&:severity), 'bleeders' => {}, 'parasites' => {},
+        'lodged' => {}, 'poisoned' => false, 'diseased' => false }
+    end
+
+    # Each perceive returns the next list of wounds; a perceive past the last
+    # one fails the example instead of looping forever.
+    def perceive_returns(*wound_lists)
+      allow(DRCH).to receive(:perceive_health) do
+        perceives << true
+        raise 'heal_self kept perceiving' if perceives.length > wound_lists.length
+
+        health(wound_lists[perceives.length - 1])
+      end
+    end
+
+    let(:scars) { ['right leg', 'left leg', 'chest'].map { |part| wound(part, 4, scar: true) } }
+    let(:arm_wound) { wound('right arm', 4) }
+
+    before do
+      DRStats.health = 100
+      healme.instance_variable_set(:@spells, { 'Heal Wounds' => {} })
+      healme.instance_variable_set(:@warned_no_spell, {})
+      healme.instance_variable_set(:@wound_severity_threshold, 0)
+      healme.instance_variable_set(:@body_parts_not_to_heal, [])
+      healme.instance_variable_set(:@max_wounds_to_heal_between_perceives, 3)
+      allow(DRC).to receive(:message) { |message| messages << message }
+      allow(healme).to receive(:heal_wound) { |each_wound| healed << each_wound }
+    end
+
+    it 'heals the wounds ranked behind scars it cannot heal, then stops' do
+      perceive_returns(scars + [arm_wound], scars)
+
+      healme.heal_self
+
+      expect(healed).to eq([arm_wound])
+      expect(perceives.length).to eq(2)
+    end
+
+    it 'stops at once when only scars are left, warning once' do
+      perceive_returns(scars)
+
+      healme.heal_self
+
+      expect(healed).to be_empty
+      expect(messages.grep(/'Heal Scars' is neither configured/).length).to eq(1)
+    end
+
+    it 'heals scars once Heal Scars is configured' do
+      healme.instance_variable_get(:@spells)['Heal Scars'] = {}
+      perceive_returns(scars, [])
+
+      healme.heal_self
+
+      expect(healed).to eq(scars)
+      expect(messages).to be_empty
+    end
+  end
+
   # The hook clears @poisoned when the flushed flag is set, so the next
   # attend_vitals does not cast Flush Poisons again before a perceive.
   describe 'poison flushed' do
