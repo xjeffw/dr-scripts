@@ -447,6 +447,56 @@ RSpec.describe SafeRoom do
       end
     end
 
+    context 'with wait_seconds' do
+      before do
+        DRRoom.pcs = ['Healer']
+        DRRoom.room_objs = []
+      end
+
+      it 'waits that long, in 5-second checks, for the empath' do
+        instance = build_instance
+        allow(instance).to receive(:need_healing?).and_return(true)
+        pause_count = 0
+        allow(instance).to receive(:pause) { pause_count += 1 }
+
+        instance.send(:use_pc_empath?, empath.merge('wait_seconds' => 600))
+
+        expect(pause_count).to eq(120)
+      end
+
+      it 'rounds a wait that is not a multiple of 5 up and waits at least once' do
+        instance = build_instance
+        expect(instance.send(:pc_empath_wait_rounds, { 'wait_seconds' => 12 })).to eq(3)
+        expect(instance.send(:pc_empath_wait_rounds, { 'wait_seconds' => 0 })).to eq(1)
+        expect(instance.send(:pc_empath_wait_rounds, {})).to eq(24)
+      end
+    end
+
+    context 'with look_in_room' do
+      let(:empath) { { 'name' => 'Healer', 'id' => 123, 'look_in_room' => true } }
+
+      it 'goes on without touching the plants when the empath is not there' do
+        instance = build_instance(plant_regex: /vela'tohr bloom/)
+        DRRoom.pcs = ['Otherperson']
+        DRRoom.room_objs = ["a vela'tohr bloom"]
+        allow(instance).to receive(:need_healing?).and_return(true)
+
+        expect(instance.send(:use_pc_empath?, empath)).to be false
+        expect(DRCT).to have_received(:walk_to).with(123)
+        expect(drain_sent_messages).not_to include(a_string_matching(/touch|whisper/))
+      end
+
+      it 'asks the empath for healing when they are there' do
+        instance = build_instance
+        DRRoom.pcs = ['Healer']
+        DRRoom.room_objs = []
+        allow(instance).to receive(:need_healing?).and_return(true, false, false)
+
+        expect(instance.send(:use_pc_empath?, empath)).to be true
+        expect(drain_sent_messages).to include('whisper Healer heal')
+      end
+    end
+
     # -- name comparison fix (empath['name'] not empath hash) ----------------
 
     context 'when empath is in the room and a healing plant is present' do
@@ -921,6 +971,21 @@ RSpec.describe SafeRoom do
         allow(DRCM).to receive(:ensure_copper_on_hand)
 
         expect(instance.send(:use_pc_empaths?, [empath], settings)).to be true
+      end
+    end
+
+    context 'with look_in_room' do
+      it 'goes to the room without asking the game whether the empath is logged in' do
+        instance = build_instance
+        DRRoom.pcs = ['Otherperson']
+        empath = { 'name' => 'Healer', 'id' => 123, 'look_in_room' => true }
+        validator = instance.instance_variable_get(:@validator)
+        allow(validator).to receive(:in_game?)
+        allow(instance).to receive(:use_pc_empath?).and_return(false)
+
+        expect(instance.send(:use_pc_empaths?, [empath], settings)).to be false
+        expect(instance).to have_received(:use_pc_empath?).with(empath)
+        expect(validator).not_to have_received(:in_game?)
       end
     end
 

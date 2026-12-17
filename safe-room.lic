@@ -329,7 +329,7 @@ class SafeRoom
         .map { |room| pc_empaths.select { |empath| empath['id'] == room } }
         .flatten
         .each do |empath|
-      next unless empath['name'].upcase == 'EV' || DRRoom.pcs.include?(empath['name'].capitalize) || @validator.in_game?(empath['name'])
+      next unless empath['look_in_room'] || empath['name'].upcase == 'EV' || DRRoom.pcs.include?(empath['name'].capitalize) || @validator.in_game?(empath['name'])
       next unless use_pc_empath?(empath)
 
       DRCM.ensure_copper_on_hand(settings.safe_room_tip_threshold || 0, settings)
@@ -345,7 +345,10 @@ class SafeRoom
 
     DRCT.walk_to empath['id']
 
-    if !DRRoom.pcs.include?(empath['name']) && /.*vela.tohr (\w+)/ =~ DRRoom.room_objs.grep(@plant_regex).to_s
+    if !DRRoom.pcs.include?(empath['name']) && empath['look_in_room']
+      echo "***STATUS*** #{empath['name']} is not here"
+      return false
+    elsif !DRRoom.pcs.include?(empath['name']) && /.*vela.tohr (\w+)/ =~ DRRoom.room_objs.grep(@plant_regex).to_s
       Flags.add('doneheal', /#{LINE_START}You sense that this particular .* has healed all that it can.$/, /^You no longer feel the warmth from the touch of the/, /^The last of your wounds knit shut/)
       while /.*vela.tohr (\w+)/ =~ DRRoom.room_objs.grep(@plant_regex).to_s
         fput("touch #{Regexp.last_match(1)}")
@@ -382,7 +385,7 @@ class SafeRoom
       fput("listen to #{empath['name']}")
 
       Flags.add('doneheal', *done_healing_matchers(empath))
-      24.times do
+      pc_empath_wait_rounds(empath).times do
         pause 5
         break if Flags['doneheal']
         break unless need_healing?
@@ -393,6 +396,11 @@ class SafeRoom
     end
 
     !need_healing?
+  end
+
+  # 5-second checks while waiting for a PC empath: wait_seconds (default 120).
+  def pc_empath_wait_rounds(empath)
+    [((empath['wait_seconds'] || 120).to_i / 5.0).ceil, 1].max
   end
 
   # What the PC empath says when done. Only the empath's own line counts: it

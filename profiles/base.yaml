@@ -787,6 +787,17 @@ safe_room_give:
 safe_room_tip_threshold:
 safe_room_tip_amount:
 safe_room_empath:
+# PC empaths to try before the NPC healer, nearest first. Each: name and id (their room);
+# optional start_heal_action, done_healing_matches, and
+#   look_in_room: true   walk to the room and look for them there, without first asking
+#                        the game (FIND) if they are logged in; when they are not there,
+#                        go on (no vela'tohr plants in their room)
+#   wait_seconds: 600    how long to wait for them to whisper "Done!" (default 120)
+# safe_room_empaths:
+#   - name: Ashwindt
+#     id: 6870
+#     look_in_room: true
+#     wait_seconds: 600
 safe_room_empaths:
 
 # override the npc healer to use from hometown
@@ -1786,6 +1797,11 @@ saferoom_health_threshold: 7
 # the hometown NPC healer (as other guilds do) when what healme left still scores above
 # saferoom_health_threshold: scars before you know Heal Scars, or wounds it could not finish.
 empath_npc_healer_fallback: false
+
+# ;heal-other wait (Empaths): the room to wait in, and the characters whose wounds to take
+# when they come into it or whisper "heal" (safe-room does, with you in safe_room_empaths).
+heal_other_room:
+heal_other_patients: []
 
 # https://elanthipedia.play.net/Lich_script_repository#restock
 restock:

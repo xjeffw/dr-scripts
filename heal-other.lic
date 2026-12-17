@@ -7,10 +7,22 @@
 
     ;heal-other <player>          take every fresh wound you can safely take
     ;heal-other <player> scars    take their scars as well
+    ;heal-other wait [scars]      wait for patients and heal them as they come
 
   TOUCHes the patient, starts a TRANSFER for each wound (one per body part and
   layer, all running at once) and waits until the game reports each of them fully
   healed. Then it runs healme to heal what you took on.
+
+  `wait` walks to heal_other_room and stays there until stopped. A character
+  named in heal_other_patients who comes into the room or whispers "heal" to
+  you (as safe-room does with you in its safe_room_empaths) is healed this way,
+  in up to MAX_ROUNDS rounds of taking wounds and healing your own, as long as a
+  round takes something. Then you whisper "Done!", which ends safe-room's wait:
+  it goes on to the NPC healer for what you left.
+
+    heal_other_room: 6870
+    heal_other_patients:
+      - Rakava
 
   Scars are left with the patient unless you pass `scars` or know Heal Scars
   (Heal Scars in the 'healing' waggle set or HS in empath_healing:, which is what
@@ -29,6 +41,8 @@ class HealOther
   MIN_VITALITY = 60
   # Stop waiting for transfers after this long without a progress line.
   IDLE_SECONDS = 90
+  # `wait`: rounds of taking wounds and healing your own per patient visit.
+  MAX_ROUNDS = 3
 
   TRANSFER_STARTED = /You feel the transfer beginning|already have an active transfer with/.freeze
   TRANSFER_NOTHING = /is not wounded in that location/.freeze
@@ -42,10 +56,20 @@ class HealOther
 
   HOOK_NAME = 'heal-other-progress'
 
+  # `wait`: "Xaniste whispers, "heal"" on the tag-stripped line. A title may
+  # come before the name, but no quote: other players' speech always has one.
+  HEAL_REQUEST = /^(?:[^"]+ )?(?<name>\w+) whispers, "heal"$/i.freeze
+  REQUEST_HOOK_NAME = 'heal-other-requests'
+  WHISPER_RESPONSES = [/^You whisper/i, /could not find/i, /You are unable to whisper/i, /^Whisper what to who\?/i].freeze
+
   def initialize
     arg_definitions = [
       [
-        { name: 'player', regex: /^[A-Za-z]+$/, description: 'Character whose wounds to take' },
+        { name: 'player', regex: /^(?!wait$)[A-Za-z]+$/i, description: 'Character whose wounds to take' },
+        { name: 'scars', regex: /^scars$/i, optional: true, description: 'Take their scars as well' }
+      ],
+      [
+        { name: 'wait', regex: /^wait$/i, description: 'Wait in heal_other_room and heal heal_other_patients as they come' },
         { name: 'scars', regex: /^scars$/i, optional: true, description: 'Take their scars as well' }
       ]
     ]
@@ -57,33 +81,119 @@ class HealOther
       exit
     end
 
-    @patient = args.player
     @take_scars = !args.scars.nil? || heal_scars_known?(settings)
     @events = []
 
-    heal_patient
-    DRC.wait_for_script_to_complete('healme')
+    if args.wait
+      wait_for_patients(settings)
+    else
+      @patient = args.player
+      heal_patient
+      DRC.wait_for_script_to_complete('healme')
+    end
   end
 
+  # Takes what wounds it can from @patient and waits for the transfers.
+  # @return [Boolean] true if any transfer started
   def heal_patient
     theirs = DRCH.perceive_health_other(@patient)
     unless theirs
       DRC.message("heal-other: could not TOUCH #{@patient}.")
-      return
+      return false
     end
 
     mine = DRCH.perceive_health
     wounds = select_wounds(all_wounds(theirs), all_wounds(mine))
     if wounds.empty?
       echo "#{@patient} has no wounds to take."
-      return
+      return false
     end
 
     start_progress_hook
     pending = take_wounds(wounds)
     wait_for_transfers(pending) unless pending.empty?
+    !pending.empty?
   ensure
     DownstreamHook.remove(HOOK_NAME)
+  end
+
+  # `wait`: heals the listed patients as they come, until the script is stopped.
+  def wait_for_patients(settings)
+    @friends = Array(settings.heal_other_patients).map(&:to_s).reject(&:empty?)
+    if @friends.empty?
+      DRC.message('heal-other: list the characters to wait for in heal_other_patients.')
+      exit
+    end
+
+    @queue = []
+    @asked = []
+    @present = []
+    @serving = nil
+    DRCT.walk_to(settings.heal_other_room) if settings.heal_other_room
+    start_request_hook
+    DRC.wait_for_script_to_complete('healme')
+    echo "Waiting for #{@friends.join(', ')}."
+
+    loop do
+      clear
+      note_arrivals
+      name = @queue.shift
+      name ? serve(name) : pause(1)
+    end
+  end
+
+  # @return [Boolean] true if name is one of heal_other_patients
+  def friend?(name)
+    @friends.any? { |friend| friend.casecmp?(name.to_s) }
+  end
+
+  # Queues patients who have come into the room since the last look.
+  def note_arrivals
+    here = DRRoom.pcs.select { |pc| friend?(pc) }
+    here.each { |name| queue_patient(name) unless @present.any? { |seen| seen.casecmp?(name) } }
+    @present = here
+  end
+
+  # Queues a patient once; asked is true when they whispered "heal".
+  def queue_patient(name, asked: false)
+    @asked << name.downcase if asked && !@asked.include?(name.downcase)
+    return if @serving&.casecmp?(name)
+    return if @queue.any? { |queued| queued.casecmp?(name) }
+
+    @queue << name
+  end
+
+  def start_request_hook
+    DownstreamHook.add(REQUEST_HOOK_NAME, proc { |line|
+      record_request(line)
+      line
+    })
+  end
+
+  def record_request(line)
+    match = HEAL_REQUEST.match(line.to_s.gsub(/<[^>]*>/, '').strip)
+    return unless match && friend?(match[:name])
+
+    queue_patient(match[:name], asked: true)
+  end
+
+  # Rounds of taking the patient's wounds and healing your own, while a round
+  # takes something. Whispers "Done!" if they asked or anything was taken.
+  def serve(name)
+    @serving = name
+    @patient = name
+    took = false
+    MAX_ROUNDS.times do
+      break unless DRRoom.pcs.any? { |pc| pc.casecmp?(name) }
+      break unless heal_patient
+
+      took = true
+      DRC.wait_for_script_to_complete('healme')
+    end
+    asked = @asked.delete(name.downcase)
+    DRC.bput("whisper #{name} Done!", *WHISPER_RESPONSES) if took || asked
+  ensure
+    @serving = nil
   end
 
   # @return [Boolean] true if healme has Heal Scars to cast
@@ -217,6 +327,7 @@ end
 
 before_dying do
   DownstreamHook.remove(HealOther::HOOK_NAME)
+  DownstreamHook.remove(HealOther::REQUEST_HOOK_NAME)
 end
 
 HealOther.new

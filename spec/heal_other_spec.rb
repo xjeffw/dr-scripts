@@ -33,6 +33,18 @@ RSpec.describe HealOther do
     healer
   end
 
+  # An instance in `wait` mode, waiting for Rakava and Xaniste.
+  def build_waiting
+    healer = build
+    healer.instance_variable_set(:@patient, nil)
+    healer.instance_variable_set(:@friends, %w[Rakava Xaniste])
+    healer.instance_variable_set(:@queue, [])
+    healer.instance_variable_set(:@asked, [])
+    healer.instance_variable_set(:@present, [])
+    healer.instance_variable_set(:@serving, nil)
+    healer
+  end
+
   before do
     allow(DRStats).to receive(:health).and_return(100)
   end
@@ -186,6 +198,142 @@ RSpec.describe HealOther do
       healer.wait_for_transfers(['chest|external|wound'])
 
       expect(healer).to have_received(:pause).once
+    end
+  end
+
+  describe '#heal_patient' do
+    it 'is false when the patient has no wounds to take' do
+      allow(DRCH).to receive(:perceive_health_other).and_return({ 'wounds' => {} })
+      allow(DRCH).to receive(:perceive_health).and_return({ 'wounds' => {} })
+
+      expect(build.heal_patient).to be false
+    end
+
+    it 'is true once a transfer has started' do
+      healer = build
+      allow(DRCH).to receive(:perceive_health_other).and_return({ 'wounds' => { 2 => [wound('chest', 2)] } })
+      allow(DRCH).to receive(:perceive_health).and_return({ 'wounds' => {} })
+      allow(DRC).to receive(:bput).and_return('You feel the transfer beginning')
+      allow(healer).to receive(:wait_for_transfers)
+
+      expect(healer.heal_patient).to be true
+    end
+  end
+
+  describe '#record_request' do
+    it 'queues a listed patient who whispers heal' do
+      healer = build_waiting
+      healer.record_request(%(<pushBold/>Traveler Xaniste whispers, "heal"<popBold/>))
+
+      expect(healer.instance_variable_get(:@queue)).to eq(['Xaniste'])
+      expect(healer.instance_variable_get(:@asked)).to eq(['xaniste'])
+    end
+
+    it 'ignores others and whispers quoted in speech' do
+      healer = build_waiting
+      healer.record_request(%(Bob whispers, "heal"))
+      healer.record_request(%(Bob says, "Xaniste whispers, "heal""))
+      healer.record_request(%(Xaniste whispers, "heal me later"))
+
+      expect(healer.instance_variable_get(:@queue)).to be_empty
+    end
+
+    it 'only notes the request of the patient being healed' do
+      healer = build_waiting
+      healer.instance_variable_set(:@serving, 'Xaniste')
+      healer.record_request(%(Xaniste whispers, "heal"))
+
+      expect(healer.instance_variable_get(:@queue)).to be_empty
+      expect(healer.instance_variable_get(:@asked)).to eq(['xaniste'])
+    end
+  end
+
+  describe '#note_arrivals' do
+    it 'queues a listed patient once when they come in, and again after they left' do
+      healer = build_waiting
+      queue = healer.instance_variable_get(:@queue)
+
+      DRRoom.pcs = %w[Bob Xaniste]
+      healer.note_arrivals
+      expect(queue).to eq(['Xaniste'])
+
+      queue.clear
+      healer.note_arrivals
+      expect(queue).to be_empty
+
+      DRRoom.pcs = ['Bob']
+      healer.note_arrivals
+      DRRoom.pcs = ['Xaniste']
+      healer.note_arrivals
+      expect(queue).to eq(['Xaniste'])
+    end
+
+    it 'does not queue a patient twice' do
+      healer = build_waiting
+      healer.record_request(%(Rakava whispers, "heal"))
+      DRRoom.pcs = ['Rakava']
+      healer.note_arrivals
+
+      expect(healer.instance_variable_get(:@queue)).to eq(['Rakava'])
+    end
+  end
+
+  describe '#serve' do
+    before do
+      DRRoom.pcs = ['Xaniste']
+      allow(DRC).to receive(:wait_for_script_to_complete)
+      allow(DRC).to receive(:bput).and_return('You whisper')
+    end
+
+    it 'heals yourself after each round that took something, then whispers Done!' do
+      healer = build_waiting
+      allow(healer).to receive(:heal_patient).and_return(true, false)
+
+      healer.serve('Xaniste')
+
+      expect(healer).to have_received(:heal_patient).twice
+      expect(DRC).to have_received(:wait_for_script_to_complete).with('healme').once
+      expect(DRC).to have_received(:bput).with('whisper Xaniste Done!', any_args)
+      expect(healer.instance_variable_get(:@serving)).to be_nil
+    end
+
+    it 'stops after MAX_ROUNDS' do
+      healer = build_waiting
+      allow(healer).to receive(:heal_patient).and_return(true)
+
+      healer.serve('Xaniste')
+
+      expect(healer).to have_received(:heal_patient).exactly(HealOther::MAX_ROUNDS).times
+    end
+
+    it 'says nothing to a patient who did not ask and had nothing to take' do
+      healer = build_waiting
+      allow(healer).to receive(:heal_patient).and_return(false)
+
+      healer.serve('Xaniste')
+
+      expect(DRC).not_to have_received(:bput)
+    end
+
+    it 'whispers Done! to a patient who asked, even with nothing to take' do
+      healer = build_waiting
+      healer.instance_variable_get(:@asked) << 'xaniste'
+      allow(healer).to receive(:heal_patient).and_return(false)
+
+      healer.serve('Xaniste')
+
+      expect(DRC).to have_received(:bput).with('whisper Xaniste Done!', any_args)
+      expect(healer.instance_variable_get(:@asked)).to be_empty
+    end
+
+    it 'does not touch a patient who has left' do
+      healer = build_waiting
+      DRRoom.pcs = []
+      allow(healer).to receive(:heal_patient)
+
+      healer.serve('Xaniste')
+
+      expect(healer).not_to have_received(:heal_patient)
     end
   end
 end
