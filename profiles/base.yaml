@@ -1782,6 +1782,10 @@ healme:
 # Uses a scoring based system to determine when to go get healed after combat, 0 means always. 10 is 10 minor abraisions or 5 tiny scratches, etc
 # Run ;en echo DRCH.check_health to see your current wound value
 saferoom_health_threshold: 7
+# Empaths: safe-room heals you with healme in your safe_room. Set this to true to then go to
+# the hometown NPC healer (as other guilds do) when what healme left still scores above
+# saferoom_health_threshold: scars before you know Heal Scars, or wounds it could not finish.
+empath_npc_healer_fallback: false
 
 # https://elanthipedia.play.net/Lich_script_repository#restock
 restock:

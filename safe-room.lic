@@ -59,38 +59,55 @@ class SafeRoom
     if use_pc_empaths?(pc_empaths, settings)
       # If the player is healed via use_pc_empaths? then no further action is needed
     elsif DRStats.empath?
-      DRCT.walk_to(settings.safe_room) unless args.skip
-      DRC.wait_for_script_to_complete('healme')
+      heal_as_empath(settings, args.skip)
     elsif !DRStats.necromancer? || settings.necro_force_safe_room
-      add_npc_healer_flags
-
-      town_data = get_data('town')
-      if settings.force_healer_town
-        hometown_name = settings.force_healer_town
-        hometown = town_data[settings.force_healer_town]
-      else
-        hometown_name = settings.hometown
-        hometown = town_data[settings.hometown]
-      end
-
-      DRCM.ensure_copper_on_hand(@withdraw_amount, settings, hometown_name)
-      wait_at_empath(hometown['npc_empath']['id'])
-      stop_idle_activities
-      DRC.fix_standing
-      if settings.hometown != hometown_name
-        bank_amount, _ = DRCM.deposit_coins(0, settings, hometown_name)
-        if @keep_bank_amount && bank_amount > @keep_bank_amount
-          DRCM.minimize_coins(bank_amount - @keep_bank_amount).each { |amount|
-            DRCM.withdraw_exact_amount?(amount, settings, hometown_name)
-          }
-        end
-      end
+      heal_at_npc_healer(settings)
     elsif settings.necro_safe_room_use_devour
       @health_threshold = 0 if @force_healing
       devour_healing(settings, args.skip)
     end
 
     give_and_take(settings.safe_room_id, settings.safe_room_give, settings.safe_room_take)
+  end
+
+  # An Empath heals with healme in the safe_room. healme leaves what no
+  # configured spell heals (scars before Heal Scars is learned) and wounds its
+  # spells could not finish. With empath_npc_healer_fallback, if those still
+  # score above saferoom_health_threshold, the hometown NPC healer heals them.
+  def heal_as_empath(settings, skip)
+    DRCT.walk_to(settings.safe_room) unless skip
+    DRC.wait_for_script_to_complete('healme')
+    return unless settings.empath_npc_healer_fallback
+    return unless need_healing?
+
+    echo '***STATUS*** healme could not heal everything, going to the NPC healer'
+    heal_at_npc_healer(settings)
+  end
+
+  def heal_at_npc_healer(settings)
+    add_npc_healer_flags
+
+    town_data = get_data('town')
+    if settings.force_healer_town
+      hometown_name = settings.force_healer_town
+      hometown = town_data[settings.force_healer_town]
+    else
+      hometown_name = settings.hometown
+      hometown = town_data[settings.hometown]
+    end
+
+    DRCM.ensure_copper_on_hand(@withdraw_amount, settings, hometown_name)
+    wait_at_empath(hometown['npc_empath']['id'])
+    stop_idle_activities
+    DRC.fix_standing
+    if settings.hometown != hometown_name
+      bank_amount, _ = DRCM.deposit_coins(0, settings, hometown_name)
+      if @keep_bank_amount && bank_amount > @keep_bank_amount
+        DRCM.minimize_coins(bank_amount - @keep_bank_amount).each { |amount|
+          DRCM.withdraw_exact_amount?(amount, settings, hometown_name)
+        }
+      end
+    end
   end
 
   def add_npc_healer_flags

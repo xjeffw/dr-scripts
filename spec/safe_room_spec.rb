@@ -182,6 +182,85 @@ RSpec.describe SafeRoom do
   end
 
   # ---------------------------------------------------------------------------
+  # heal_as_empath
+  # ---------------------------------------------------------------------------
+
+  describe '#heal_as_empath' do
+    # Scars healme leaves without Heal Scars: severity 3, score 9.
+    let(:scars_left) { { 'wounds' => { 3 => ['right hand'] }, 'poisoned' => false } }
+
+    def empath_settings(fallback)
+      OpenStruct.new(safe_room: 5992, empath_npc_healer_fallback: fallback)
+    end
+
+    before do
+      allow(DRC).to receive(:wait_for_script_to_complete)
+    end
+
+    it 'heals with healme in the safe room' do
+      instance = build_instance
+      allow(instance).to receive(:heal_at_npc_healer)
+
+      instance.send(:heal_as_empath, empath_settings(false), nil)
+
+      expect(DRCT).to have_received(:walk_to).with(5992)
+      expect(DRC).to have_received(:wait_for_script_to_complete).with('healme')
+    end
+
+    it 'stays where it is with skip' do
+      instance = build_instance
+      allow(instance).to receive(:heal_at_npc_healer)
+
+      instance.send(:heal_as_empath, empath_settings(false), 'skip')
+
+      expect(DRCT).not_to have_received(:walk_to)
+      expect(DRC).to have_received(:wait_for_script_to_complete).with('healme')
+    end
+
+    it 'leaves what healme could not heal without empath_npc_healer_fallback' do
+      instance = build_instance
+      allow(instance).to receive(:heal_at_npc_healer)
+      allow(DRCH).to receive(:check_health).and_return(scars_left)
+
+      instance.send(:heal_as_empath, empath_settings(nil), nil)
+
+      expect(DRCH).not_to have_received(:check_health)
+      expect(instance).not_to have_received(:heal_at_npc_healer)
+    end
+
+    it 'goes to the NPC healer for what healme could not heal with empath_npc_healer_fallback' do
+      instance = build_instance(health_threshold: 0)
+      settings = empath_settings(true)
+      allow(instance).to receive(:heal_at_npc_healer)
+      allow(DRCH).to receive(:check_health).and_return(scars_left)
+
+      instance.send(:heal_as_empath, settings, nil)
+
+      expect(DRC).to have_received(:wait_for_script_to_complete).with('healme').ordered
+      expect(instance).to have_received(:heal_at_npc_healer).with(settings).ordered
+    end
+
+    it 'does not go to the NPC healer when healme healed everything' do
+      instance = build_instance(health_threshold: 0)
+      allow(instance).to receive(:heal_at_npc_healer)
+
+      instance.send(:heal_as_empath, empath_settings(true), nil)
+
+      expect(instance).not_to have_received(:heal_at_npc_healer)
+    end
+
+    it 'does not go to the NPC healer when what is left scores at or below the threshold' do
+      instance = build_instance(health_threshold: 9)
+      allow(instance).to receive(:heal_at_npc_healer)
+      allow(DRCH).to receive(:check_health).and_return(scars_left)
+
+      instance.send(:heal_as_empath, empath_settings(true), nil)
+
+      expect(instance).not_to have_received(:heal_at_npc_healer)
+    end
+  end
+
+  # ---------------------------------------------------------------------------
   # use_pc_empath?
   # ---------------------------------------------------------------------------
 
