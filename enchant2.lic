@@ -1,0 +1,461 @@
+# frozen_string_literal: true
+
+=begin
+  Trains Enchanting: makes the artificing recipe for your Enchanting rank over
+  and over with ;enchant, buying what each item needs at your hometown's
+  enchanting society, and throws each finished item away. Also runs
+  ;sigilharvest for the sigils that recipe takes.
+
+  ;enchant2                 make items until Enchanting reaches craft_max_mindstate
+  ;enchant2 <count>         make at most <count> items
+  ;enchant2 harvest [mins]  ;sigilharvest a sigil the recipe takes, the one you
+                            have fewest of that grows near your hometown this season
+  ;enchant2 reset           clear the failures that stop ;enchant2 (see below)
+
+  The recipe by rank (as ;craft enchanting): radiant trinket to 25, flash
+  trinket to 50, wind trinket to 100, earth trinket to 175, basic holy ritual
+  focus to 300, runestones to 850, then frost and electric focus.
+  enchant2_recipe names another. A base item the society sells (bone totems)
+  is bought; any other (runestones, gems) must be in crafting_container.
+
+  Sigil-scrolls in crafting_container are used first, harvested or bought, and
+  a missing one is bought unless enchant2_buy_sigils is false. When the game
+  asks mid-enchant for a sigil you have none of, it is bought and the enchant
+  resumed. Any other enchant that does not finish is cleared off the brazier
+  (the fount is kept) and the run stops; after
+  MAX_FAILURES such runs in a row ;enchant2 does nothing until ;enchant2 reset.
+
+  Settings:
+    crafting_container, crafting_items_in_container, enchanting_belt and
+    enchanting_tools   as ;enchant uses them
+    hometown, force_crafting_town   the enchanting society (Crossing,
+                       Riverhaven, Shard, ...)
+    enchanting_room    a brazier room to use instead of the society's
+    craft_max_mindstate   stop at this Enchanting mindstate
+    worn_trashcan, worn_trashcan_verb   where finished items go
+    enchant2_recipe    recipe to make instead of the one for your rank
+    enchant2_max_items   most items one run makes
+    enchant2_buy_sigils   buy missing sigil-scrolls
+    enchant2_harvest_precision, enchant2_harvest_minutes   ;sigilharvest's
+                       precision target and minutes for ;enchant2 harvest
+    sigil_harvest_settings   as ;sigilharvest uses it
+=end
+
+class Enchant2
+  # Enchanting rank up to which each recipe trains, as in craft.lic.
+  RECIPE_BY_RANK = [
+    [25, 'a radiant trinket'],
+    [50, 'a flash trinket'],
+    [100, 'a wind trinket'],
+    [175, 'an earth trinket'],
+    [300, 'basic holy ritual focus'],
+    [425, 'strange arrow runestone'],
+    [550, 'gauge flow runestone'],
+    [700, 'dispel runestone'],
+    [850, 'lay ward runestone'],
+    [1175, 'a frost focus'],
+    [Float::INFINITY, 'an electric focus']
+  ].freeze
+
+  # Runs in a row that ended in a failed enchant before ;enchant2 stops
+  # starting, so a fault that ruins every item does not spend sigils for good.
+  MAX_FAILURES = 3
+  # Resumes of one item after buying a sigil the game asked for.
+  MAX_RESUMES = 3
+  # Coppers kept for one purchase: the dearest sigil-scroll sells for 2650.
+  SIGIL_COPPER = 3000
+  BASE_ITEM_COPPER = 200
+  FOUNT_COPPER = 400
+  # Withdrawn on top of what is needed, so most items need no bank trip.
+  WITHDRAW_EXTRA = 5000
+
+  # The game's lines that end an enchant: the item done, or a backlash.
+  # As in enchant.lic, they match the game's own line, not a player's speech.
+  COMPLETE_PATTERNS = [
+    /^(?:<[^>]*>|[^"<])*?With the enchanting process completed, you believe it is safe to collect your things once more\./i,
+    /^(?:<[^>]*>|[^"<])*?With the enchantment complete/i,
+    /^(?:<[^>]*>|[^"<])*?With enchanting complete/i
+  ].freeze
+  BACKLASH_PATTERN = /^(?:<[^>]*>|[^"<])*?Suddenly the streams slip through your grasp and cascade violently against each other/i.freeze
+  # The game asking for a sigil; type is blank when it names none (;enchant
+  # then traces congruence).
+  SIGIL_PATTERN = /^(?:<[^>]+>)*You need another (?<type>[\w ]*)(?<order>primary|secondary) sigil to continue the enchanting process/.freeze
+
+  # LOOK ON the brazier.
+  BRAZIER_CONTENTS = /^[^"]*?On the .*?brazier you see (?<items>.*)\./.freeze
+  BRAZIER_EMPTY = /^[^"]*?There is nothing/i.freeze
+  # CLEAN the brazier, which the game has confirmed.
+  CLEAN_PREPARE = /^[^"]*?You prepare to clean off the brazier/i.freeze
+  CLEAN_NOT_LIT = /^[^"]*?The brazier is not currently lit/i.freeze
+  CLEAN_SINGED = 'a massive ball of flame jets forward and singes everything nearby'
+  # GET from the brazier.
+  GET_SUCCESS = /^You (?:get|pick up)/.freeze
+  GET_FAILURES = [/^What were you referring to/, /^You need a free hand/, /far too dangerous/i].freeze
+
+  SEASON_PATTERN = /^It is currently (?<season>\w+) and it is/.freeze
+
+  FLAG_NAMES = %w[enchant2-complete enchant2-backlash enchant2-sigil].freeze
+
+  ARG_DEFINITIONS = [
+    [
+      { name: 'harvest', regex: /^harvest$/i, description: 'Harvest a sigil the recipe takes with ;sigilharvest.' },
+      { name: 'minutes', regex: /^\d+$/, optional: true, description: 'Minutes to harvest (default enchant2_harvest_minutes).' }
+    ],
+    [
+      { name: 'reset', regex: /^reset$/i, description: 'Clear the failures that stop ;enchant2.' }
+    ],
+    [
+      { name: 'count', regex: /^\d+$/, optional: true, description: 'Most items to make (default enchant2_max_items).' }
+    ]
+  ].freeze
+
+  # @param settings [OpenStruct] character settings (get_settings)
+  def initialize(settings = get_settings)
+    @settings = settings
+    @hometown = settings.force_crafting_town || settings.hometown
+    @bag = settings.crafting_container
+    @bag_items = settings.crafting_items_in_container
+    @belt = settings.enchanting_belt
+    @worn_trashcan = settings.worn_trashcan
+    @worn_trashcan_verb = settings.worn_trashcan_verb
+    @max_mindstate = (settings.craft_max_mindstate || 31).to_i
+    @buy_sigils = settings.enchant2_buy_sigils != false
+  end
+
+  # @param args [OpenStruct] parsed arguments (harvest, minutes, reset, count)
+  # @return [void]
+  def run(args = parse_args(ARG_DEFINITIONS))
+    if args.reset
+      UserVars.enchant2_failures = 0
+      message('Failures cleared.')
+    elsif args.harvest
+      harvest((args.minutes || @settings.enchant2_harvest_minutes || 20).to_i)
+    else
+      train((args.count || @settings.enchant2_max_items || 10).to_i)
+    end
+  end
+
+  # Makes items until Enchanting reaches @max_mindstate, count items are made,
+  # or one cannot be made.
+  #
+  # @param count [Integer]
+  # @return [void]
+  def train(count)
+    if failures >= MAX_FAILURES
+      message("The last #{failures} runs failed to enchant. Fix what they reported, then ;enchant2 reset.")
+      return
+    end
+    @info = society_info
+    return unless @info
+
+    made = 0
+    while made < count
+      if DRSkill.getxp('Enchanting') >= @max_mindstate
+        message("Enchanting is at #{DRSkill.getxp('Enchanting')}/34, done.")
+        break
+      end
+      recipe = current_recipe
+      break unless recipe && restock?(recipe) && make_item?(recipe)
+
+      made += 1
+    end
+    message("Made #{made} item#{made == 1 ? '' : 's'}.")
+  ensure
+    FLAG_NAMES.each { |flag| Flags.delete(flag) }
+  end
+
+  # Runs ;sigilharvest near the hometown for the recipe's sigil you hold
+  # fewest of among those this season grows there; any sigil when it grows
+  # none of them.
+  #
+  # @param minutes [Integer]
+  # @return [void]
+  def harvest(minutes)
+    if @settings.sigil_harvest_settings.nil?
+      message('Set sigil_harvest_settings (danger_rooms: []) for ;sigilharvest first.')
+      return
+    end
+    recipe = current_recipe
+    return unless recipe
+
+    season = current_season
+    rooms = get_data('sigils').SigilInfo[@hometown]
+    unless rooms && season
+      message("No sigil rooms are known near #{@hometown}.")
+      return
+    end
+
+    growing = sigil_names(recipe).uniq.select { |sigil| Array(rooms.dig(sigil, season)).any? }
+    sigil = if growing.empty?
+              message("No sigil #{recipe['name']} takes grows near #{@hometown} in #{season}; harvesting any.")
+              'random'
+            else
+              growing.min_by { |name| [sigil_count(name), -Array(rooms.dig(name, season)).size] }
+            end
+    precision = (@settings.enchant2_harvest_precision || 75).to_i
+    DRC.wait_for_script_to_complete('sigilharvest', [@hometown, sigil, precision, minutes])
+  end
+
+  # The recipe for your rank, or enchant2_recipe.
+  #
+  # @return [Hash, nil] the base-recipes entry; nil (and a message) when
+  #   there is none by that name
+  def current_recipe
+    name = @settings.enchant2_recipe || recipe_name_for(DRSkill.getrank('Enchanting'))
+    recipes = get_data('recipes').crafting_recipes.select { |recipe| recipe['type'] == 'artificing' }
+    recipe = recipes.find { |each| each['name'].casecmp?(name) } ||
+             recipes.find { |each| each['name'] =~ /#{Regexp.escape(name)}/i }
+    message("No artificing recipe is named #{name}.") unless recipe
+    recipe
+  end
+
+  # @param rank [Integer]
+  # @return [String]
+  def recipe_name_for(rank)
+    RECIPE_BY_RANK.find { |max_rank, _name| rank <= max_rank }.last
+  end
+
+  # The recipe's sigils, a name once for each scroll it takes.
+  #
+  # @param recipe [Hash]
+  # @return [Array<String>]
+  def sigil_names(recipe)
+    (1..4).filter_map { |i| recipe["enchant_stock#{i}_name"] }
+  end
+
+  # The catalog number of a sigil-scroll at the society, from any recipe that
+  # takes it.
+  #
+  # @param sigil [String]
+  # @return [Integer, nil]
+  def sigil_order_number(sigil)
+    get_data('recipes').crafting_recipes.each do |recipe|
+      (1..4).each do |i|
+        return recipe["enchant_stock#{i}"] if recipe["enchant_stock#{i}_name"] == sigil && recipe["enchant_stock#{i}"]
+      end
+    end
+    nil
+  end
+
+  # Sigil-scrolls of a kind in crafting_container.
+  #
+  # @param sigil [String]
+  # @return [Integer]
+  def sigil_count(sigil)
+    DRCI.count_items_in_container("#{sigil} sigil-scroll", @bag).to_i
+  end
+
+  # The society's rooms and catalog numbers for the hometown.
+  #
+  # @return [Hash, nil]
+  def society_info
+    info = get_data('crafting')['artificing'][@hometown]
+    message("#{@hometown} has no enchanting society in base-crafting.") unless info
+    info
+  end
+
+  # Gets the sigil-scrolls, base item and fount one item takes.
+  #
+  # @param recipe [Hash]
+  # @return [Boolean] whether all are in hand or in crafting_container
+  def restock?(recipe)
+    missing = sigil_names(recipe).tally.filter_map do |sigil, needed|
+      short = needed - sigil_count(sigil)
+      [sigil, short] if short.positive?
+    end
+    base_missing = !DRCI.exists?(recipe['noun'], @bag)
+    if base_missing && !recipe['item'].is_a?(Integer)
+      message("#{recipe['name']} needs #{recipe['noun']} (#{Array(recipe['part']).join(', ')}) in your #{@bag}, which the society does not sell.")
+      return false
+    end
+    unless missing.empty? || @buy_sigils
+      message("Not enough sigil-scrolls for #{recipe['name']}: #{missing.map { |sigil, short| "#{short} #{sigil}" }.join(', ')}. Harvest them (;enchant2 harvest) or set enchant2_buy_sigils: true.")
+      return false
+    end
+
+    copper = FOUNT_COPPER + missing.sum { |_sigil, short| short * SIGIL_COPPER } + (base_missing ? BASE_ITEM_COPPER : 0)
+    return false unless copper_on_hand?(copper)
+
+    missing.each do |sigil, short|
+      return false unless buy_sigils?(sigil, short)
+    end
+    if base_missing
+      DRCT.order_item(@info['stock-room'], recipe['item'])
+      DRCC.stow_crafting_item(recipe['noun'].split.last, @bag, @belt)
+      unless DRCI.exists?(recipe['noun'], @bag)
+        message("Could not buy a #{recipe['noun']}.")
+        return false
+      end
+    end
+    # A new fount when this one has fewer than three uses left.
+    DRCC.fount(@info['tool-room'], 1, @info['fount'], 2, @bag, @bag_items, @belt)
+    true
+  end
+
+  # Buys sigil-scrolls into crafting_container.
+  #
+  # @param sigil [String]
+  # @param short [Integer] how many to buy
+  # @return [Boolean] whether that many more are in crafting_container
+  def buy_sigils?(sigil, short)
+    number = sigil_order_number(sigil)
+    unless number
+      message("The society does not sell #{sigil} sigil-scrolls.")
+      return false
+    end
+    before = sigil_count(sigil)
+    DRCC.order_enchant(@info['stock-room'], short, number, @bag, @belt)
+    return true if sigil_count(sigil) >= before + short
+
+    message("Could not buy #{short} #{sigil} sigil-scroll#{short == 1 ? '' : 's'}.")
+    false
+  end
+
+  # Whether there are coppers for the purchases, withdrawing more when not.
+  #
+  # @param copper [Integer]
+  # @return [Boolean]
+  def copper_on_hand?(copper)
+    return true if DRCM.wealth(@hometown) >= copper
+    return true if DRCM.ensure_copper_on_hand(copper + WITHDRAW_EXTRA, @settings, @hometown)
+
+    message("Could not get #{copper} coppers for enchanting supplies.")
+    false
+  end
+
+  # Makes one item at a free brazier and throws it away. A sigil the game
+  # asks for and you lack is bought and the enchant resumed, back at the same
+  # brazier: a search for a free one would clean the item off it.
+  #
+  # @param recipe [Hash]
+  # @return [Boolean] whether the item was made
+  def make_item?(recipe)
+    unless DRCC.find_enchanting_room(@hometown, @settings.enchanting_room)
+      message('No free brazier.')
+      return false
+    end
+    room = Room.current.id
+    noun = recipe['noun'].split.last
+    brazier = DRRoom.room_objs.any? { |obj| obj.include?("enchanter's brazier") } ? "enchanter's brazier" : 'my brazier'
+    add_flags
+
+    run_enchant([recipe['chapter'], recipe['name'], noun])
+    resumes = 0
+    while !Flags['enchant2-complete'] && !Flags['enchant2-backlash'] && resumes < MAX_RESUMES
+      sigil = wanted_sigil
+      break unless sigil && sigil_count(sigil).zero? && @buy_sigils && copper_on_hand?(SIGIL_COPPER)
+
+      message("The #{noun} wants a #{sigil} sigil; buying one to resume.")
+      break unless buy_sigils?(sigil, 1) && DRCT.walk_to(room)
+
+      resumes += 1
+      run_enchant(['resume', noun])
+    end
+
+    if Flags['enchant2-backlash']
+      message("The #{noun} backlashed; ;enchant went to safe-room. Stopping.")
+      record_failure
+      false
+    elsif Flags['enchant2-complete']
+      UserVars.enchant2_failures = 0
+      throw_away(noun)
+      true
+    else
+      message("The #{noun} was not finished; clearing the brazier and stopping.")
+      clear_brazier(brazier)
+      record_failure
+      false
+    end
+  end
+
+  # Runs ;enchant with the flags cleared but for completion and backlash.
+  #
+  # @param args [Array]
+  # @return [void]
+  def run_enchant(args)
+    Flags.reset('enchant2-sigil')
+    DRC.wait_for_script_to_complete('enchant', args)
+  end
+
+  # The sigil the game last asked for: congruence when it named none, as
+  # ;enchant traces.
+  #
+  # @return [String, nil]
+  def wanted_sigil
+    match = Flags['enchant2-sigil']
+    return nil unless match
+
+    type = match[:type].delete(' ')
+    type.empty? ? 'congruence' : type
+  end
+
+  # @return [void]
+  def add_flags
+    Flags.add('enchant2-complete', *COMPLETE_PATTERNS)
+    Flags.add('enchant2-backlash', BACKLASH_PATTERN)
+    Flags.add('enchant2-sigil', SIGIL_PATTERN)
+  end
+
+  # Throws the finished item away when it is in hand. ;enchant ends with it
+  # there; when it is not, nothing is thrown away, since a GET could take an
+  # unworked one from crafting_container.
+  #
+  # @param noun [String]
+  # @return [void]
+  def throw_away(noun)
+    if DRCI.in_hands?(noun)
+      DRCI.dispose_trash(noun, @worn_trashcan, @worn_trashcan_verb)
+    else
+      message("The finished #{noun} is not in hand, so it was not thrown away.")
+    end
+  end
+
+  # Cleans the brazier and takes off what is on it: the fount goes back in
+  # crafting_container, the rest is thrown away.
+  #
+  # @param brazier [String] "enchanter's brazier" or "my brazier"
+  # @return [void]
+  def clear_brazier(brazier)
+    DRCI.stow_hands
+    contents = DRC.bput("look on #{brazier}", BRAZIER_CONTENTS, BRAZIER_EMPTY).match(BRAZIER_CONTENTS)
+    return unless contents
+
+    if CLEAN_PREPARE.match?(DRC.bput("clean #{brazier}", CLEAN_PREPARE, BRAZIER_EMPTY, CLEAN_NOT_LIT))
+      DRC.bput("clean #{brazier}", CLEAN_SINGED)
+    end
+    waitrt?
+    DRC.list_to_array(contents[:items]).each do |item|
+      noun = item.split.last
+      next unless GET_SUCCESS.match?(DRC.bput("get #{noun} from #{brazier}", GET_SUCCESS, *GET_FAILURES))
+
+      if noun == 'fount'
+        DRCC.stow_crafting_item('fount', @bag, @belt)
+      else
+        DRCI.dispose_trash(noun, @worn_trashcan, @worn_trashcan_verb)
+      end
+    end
+  end
+
+  # @return [Integer] runs in a row that ended in a failed enchant
+  def failures
+    UserVars.enchant2_failures.to_i
+  end
+
+  # @return [void]
+  def record_failure
+    UserVars.enchant2_failures = failures + 1
+  end
+
+  # @return [String, nil] spring, summer, fall or winter
+  def current_season
+    DRC.bput('time', SEASON_PATTERN).match(SEASON_PATTERN)&.[](:season)&.downcase
+  end
+
+  # @param text [String]
+  # @return [void]
+  def message(text)
+    Lich::Messaging.msg('bold', "Enchant2: #{text}")
+  end
+end
+
+Enchant2.new.run

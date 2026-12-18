@@ -1234,6 +1234,17 @@ crafting_training_spells_enable_sorcery_forging: false
 crafting_training_spells_enable_sorcery_squelch_warning: false
 # mindstate craft.lic will skip making an item at
 craft_max_mindstate: 31
+# ;enchant2 trains Enchanting with ;enchant until craft_max_mindstate. enchant2_recipe: an
+# artificing recipe to make instead of the one for your Enchanting rank (e.g. a flash trinket).
+# enchant2_max_items: the most items one run makes. enchant2_buy_sigils: buy the sigil-scrolls
+# crafting_container lacks; false stops instead (harvest them with ;enchant2 harvest).
+# enchant2_harvest_precision / enchant2_harvest_minutes: ;sigilharvest's precision target and
+# minutes for ;enchant2 harvest (70-80 suits lower Enchanting; 90 gives the most scrolls).
+enchant2_recipe:
+enchant2_max_items: 10
+enchant2_buy_sigils: true
+enchant2_harvest_precision: 75
+enchant2_harvest_minutes: 20
 # amount of yarn to keep on hand for craft.lic, don't exceed 300
 yarn_quantity: 100
 # amount of balsa lumber to keep on hand in trade.lic.
