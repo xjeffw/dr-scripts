@@ -106,11 +106,20 @@ class MagicTraining
     return true
   end
 
-  # Needed when training sorcery as you may experience sorcerous backlash
+  # Needed when training sorcery as you may experience sorcerous backlash.
+  # Stops training for safe-room when bleeding, poisoned, diseased, under
+  # health_threshold (50 at least) or wounded past saferoom_health_threshold.
+  # A wound score above the threshold counts, as in safe-room and pick, so a
+  # threshold of 0 ("heal any wound") still lets an unwounded caster train.
+  #
+  # @param health [Integer] health_threshold
+  # @param saferoom [Integer] saferoom_health_threshold
+  # @return [void]
+  # @raise [SystemExit] after safe-room, when injured
   def check_health(health, saferoom)
     pause 0.5 while stunned?
     health_data = DRCH.check_health
-    if bleeding? || health_data['score'] >= saferoom || DRStats.health < [50, health].max || health_data['poisoned'] || health_data['diseased']
+    if bleeding? || health_data['score'] > saferoom || DRStats.health < [50, health].max || health_data['poisoned'] || health_data['diseased']
       DRC.message("You're injured! Stopping training")
       DRC.wait_for_script_to_complete('safe-room', ['force'])
       exit

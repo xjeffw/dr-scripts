@@ -97,4 +97,31 @@ RSpec.describe MagicTraining do
       expect(DRCMM).not_to have_received(:update_astral_data).with(moonbeam, anything)
     end
   end
+
+  describe '#check_health' do
+    let(:trainer) { MagicTraining.allocate }
+    let(:healthy) { { 'score' => 0, 'bleeders' => [], 'poisoned' => false, 'diseased' => false } }
+
+    before do
+      DRStats.health = 100
+      allow(DRC).to receive(:message)
+      allow(DRC).to receive(:wait_for_script_to_complete)
+    end
+
+    # safe-room heals only a score above saferoom_health_threshold, so 0 there
+    # means "heal any wound". An unwounded caster (score 0) keeps training.
+    it 'keeps training at a wound score equal to saferoom_health_threshold' do
+      allow(DRCH).to receive(:check_health).and_return(healthy)
+
+      expect { trainer.check_health(50, 0) }.not_to raise_error
+      expect(DRC).not_to have_received(:wait_for_script_to_complete)
+    end
+
+    it 'goes to safe-room and stops at a wound score above saferoom_health_threshold' do
+      allow(DRCH).to receive(:check_health).and_return(healthy.merge('score' => 1))
+
+      expect { trainer.check_health(50, 0) }.to raise_error(SystemExit)
+      expect(DRC).to have_received(:wait_for_script_to_complete).with('safe-room', ['force'])
+    end
+  end
 end
