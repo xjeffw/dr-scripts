@@ -27,7 +27,9 @@ class CheckFavors
       DRCI.wear_item?(@settings.favor_saver)
       return
     else
-      if /could not/ =~ DRC.bput("tap my #{@settings.favor_god} orb", 'The orb is delicate', 'I could not find')
+      # With no orb, TAP MY taps a character whose name starts with "My" (Mystilai)
+      # instead: "You tap yourself on the chest."
+      if /could not|You tap yourself/ =~ DRC.bput("tap my #{@settings.favor_god} orb", 'The orb is delicate', 'I could not find', /^You tap yourself\b/)
         run_favors
         fput('stow my orb')
       elsif rub_orb?

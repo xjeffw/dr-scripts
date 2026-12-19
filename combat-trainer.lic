@@ -1435,7 +1435,10 @@ class LootProcess
     end
 
     if game_state.need_bundle
-      case DRC.bput('tap my bundle', '^You tap a \w+ bundle\b.*that you are wearing', '^I could not find what you were referring to', '^You tap a \w+ bundle\b.*inside')
+      # With no bundle, TAP MY taps a character whose name starts with "My" (Mystilai)
+      # instead: "You tap yourself on the chest." Like "I could not find", no bundle;
+      # matched so the bput ends at once instead of waiting out its timeout.
+      case DRC.bput('tap my bundle', '^You tap a \w+ bundle\b.*that you are wearing', '^I could not find what you were referring to', '^You tap a \w+ bundle\b.*inside', '^You tap yourself\b')
       when /inside/
         # A bundle in a container, not worn: often one make_bundle stowed on
         # an earlier run because it couldn't be worn. Say so once and don't

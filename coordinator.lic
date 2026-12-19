@@ -329,7 +329,9 @@ class Coordinator
     favor_count = Regexp.last_match(1).to_i
     return if favor_count >= @settings.favor_goal
 
-    if /could not/ =~ DRC.bput("tap my #{@settings.favor_god} orb", 'The orb is delicate', 'I could not find')
+    # With no orb, TAP MY taps a character whose name starts with "My" (Mystilai)
+    # instead: "You tap yourself on the chest."
+    if /could not|You tap yourself/ =~ DRC.bput("tap my #{@settings.favor_god} orb", 'The orb is delicate', 'I could not find', /^You tap yourself\b/)
       DRC.wait_for_script_to_complete('favor')
       fput('stow my orb')
     elsif rub_orb?

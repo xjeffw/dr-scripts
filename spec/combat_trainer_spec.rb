@@ -9165,6 +9165,26 @@ RSpec.describe LootProcess do
         build_corpse_loot.send(:check_skinning, 'rat', gs, corpse)
         expect(gs).to have_received(:need_bundle=).with(false)
       end
+
+      # TAP MY BUNDLE with no bundle for a character whose name starts with "My"
+      # (Mystilai): the game taps the character instead.
+      it 'takes the tap of the character itself for no bundle, without waiting out the bput' do
+        gs = corpse_game_state
+        allow(gs).to receive(:need_bundle).and_return(true)
+        tap_reply = nil
+        allow(DRC).to receive(:bput) do |command, *patterns|
+          sent << command
+          if command == 'tap my bundle'
+            tap_reply = game_reply(['You tap yourself on the chest.'], patterns)
+          else
+            game_reply(['Roundtime: 3 sec.'], patterns)
+          end
+        end
+        build_corpse_loot.send(:check_skinning, 'rat', gs, corpse)
+        expect(tap_reply).to eq('You tap yourself')
+        expect(gs).not_to have_received(:need_bundle=)
+        expect(sent).to include('skin #111')
+      end
     end
 
     describe '#dissected?' do
