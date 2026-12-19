@@ -201,6 +201,62 @@ RSpec.describe HealOther do
     end
   end
 
+  describe '#keep_alive' do
+    around do |example|
+      saved = $_LASTUPSTREAM_
+      example.run
+    ensure
+      $_LASTUPSTREAM_ = saved
+    end
+
+    let(:start) { Time.now }
+    let(:healer) { build_waiting.tap { |healer| allow(healer).to receive(:fput) } }
+
+    # Calls keep_alive at each of the given seconds after start.
+    def keep_alive_at(*seconds)
+      seconds.each do |second|
+        allow(Time).to receive(:now).and_return(start + second)
+        healer.keep_alive
+      end
+    end
+
+    it 'sends a look after KEEPALIVE_SECONDS without a command, then counts from it' do
+      $_LASTUPSTREAM_ = '[healme]>health'
+      keep_alive_at(0, HealOther::KEEPALIVE_SECONDS - 1)
+      expect(healer).not_to have_received(:fput)
+
+      keep_alive_at(HealOther::KEEPALIVE_SECONDS, HealOther::KEEPALIVE_SECONDS + 1)
+      expect(healer).to have_received(:fput).with('look').once
+
+      keep_alive_at(2 * HealOther::KEEPALIVE_SECONDS)
+      expect(healer).to have_received(:fput).with('look').twice
+    end
+
+    it "counts another script's command as activity, even a repeated one" do
+      $_LASTUPSTREAM_ = +'[go2]>look'
+      keep_alive_at(0)
+      $_LASTUPSTREAM_ = +'[go2]>look'
+      keep_alive_at(HealOther::KEEPALIVE_SECONDS - 1, HealOther::KEEPALIVE_SECONDS + 1)
+
+      expect(healer).not_to have_received(:fput)
+    end
+
+    it "answers the game's idle warning at once, and only once" do
+      keep_alive_at(0)
+      healer.record_idle_warning('YOU HAVE BEEN IDLE TOO LONG. PLEASE RESPOND.')
+      keep_alive_at(1, 2)
+
+      expect(healer).to have_received(:fput).with('look').once
+    end
+
+    it 'ignores the warning quoted by another player' do
+      healer.record_idle_warning('Bob says, "YOU HAVE BEEN IDLE TOO LONG. PLEASE RESPOND."')
+      keep_alive_at(0)
+
+      expect(healer).not_to have_received(:fput)
+    end
+  end
+
   describe '#heal_patient' do
     it 'is false when the patient has no wounds to take' do
       allow(DRCH).to receive(:perceive_health_other).and_return({ 'wounds' => {} })

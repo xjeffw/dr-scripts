@@ -24,6 +24,12 @@
     heal_other_patients:
       - Rakava
 
+  DragonRealms warns "YOU HAVE BEEN IDLE TOO LONG" about nine minutes after a
+  character's last command and disconnects it a minute later. So while it waits
+  for patients or transfers, heal-other sends KEEPALIVE_COMMAND once no command
+  has gone to the game for KEEPALIVE_SECONDS (from it or any other script), and
+  at once when that warning comes.
+
   Scars are left with the patient unless you pass `scars` or know Heal Scars
   (Heal Scars in the 'healing' waggle set or HS in empath_healing:, which is what
   healme casts): without it healme cannot heal the scars you would take on.
@@ -52,6 +58,10 @@ class HealOther
   IDLE_SECONDS = 90
   # `wait`: rounds of taking wounds and healing your own per patient visit.
   MAX_ROUNDS = 3
+  # While waiting, send KEEPALIVE_COMMAND after this long without a command
+  # to the game: well before the game's idle warning at about nine minutes.
+  KEEPALIVE_SECONDS = 300
+  KEEPALIVE_COMMAND = 'look'
 
   # Tries at each dislodged item, then counts the wound as tended.
   MAX_DISLODGES = 2
@@ -75,6 +85,10 @@ class HealOther
   HEAL_REQUEST = /^(?:[^"]+ )?(?<name>\w+) whispers, "heal"$/i.freeze
   REQUEST_HOOK_NAME = 'heal-other-requests'
   WHISPER_RESPONSES = [/^You whisper/i, /could not find/i, /You are unable to whisper/i, /^Whisper what to who\?/i].freeze
+
+  # The game's line a minute before it disconnects an idle character.
+  IDLE_WARNING = /^(?:<[^>]+>)*YOU HAVE BEEN IDLE TOO LONG/.freeze
+  IDLE_HOOK_NAME = 'heal-other-idle'
 
   def initialize
     arg_definitions = [
@@ -100,6 +114,7 @@ class HealOther
     @tend_bleeders = settings.heal_other_tend_bleeders ? true : false
     @tend_tried = []
     @events = []
+    start_idle_hook
 
     if args.wait
       wait_for_patients(settings)
@@ -157,8 +172,42 @@ class HealOther
       clear
       note_arrivals
       name = @queue.shift
-      name ? serve(name) : pause(1)
+      if name
+        serve(name)
+      else
+        keep_alive
+        pause(1)
+      end
     end
+  end
+
+  def start_idle_hook
+    DownstreamHook.add(IDLE_HOOK_NAME, proc { |line|
+      record_idle_warning(line)
+      line
+    })
+  end
+
+  def record_idle_warning(line)
+    @idle_warned = true if IDLE_WARNING.match?(line.to_s)
+  end
+
+  # Sends KEEPALIVE_COMMAND when the game has warned that you are idle, or no
+  # command has gone to the game for KEEPALIVE_SECONDS. Lich records every
+  # script's last command in $_LASTUPSTREAM_ (a new string each time), so the
+  # commands of healme and other scripts count too. Commands you type do not,
+  # which costs at most a needless look while you play by hand.
+  def keep_alive
+    if @last_command_at.nil? || !$_LASTUPSTREAM_.equal?(@last_upstream)
+      @last_upstream = $_LASTUPSTREAM_
+      @last_command_at = Time.now
+    end
+    return unless @idle_warned || Time.now - @last_command_at >= KEEPALIVE_SECONDS
+
+    @idle_warned = false
+    fput(KEEPALIVE_COMMAND)
+    @last_upstream = $_LASTUPSTREAM_
+    @last_command_at = Time.now
   end
 
   # @return [Boolean] true if name is one of heal_other_patients
@@ -388,6 +437,7 @@ class HealOther
     last_progress = Time.now
     until pending.empty?
       pause 1
+      keep_alive
       until @events.empty?
         key, done = @events.shift
         last_progress = Time.now
@@ -404,6 +454,7 @@ end
 before_dying do
   DownstreamHook.remove(HealOther::HOOK_NAME)
   DownstreamHook.remove(HealOther::REQUEST_HOOK_NAME)
+  DownstreamHook.remove(HealOther::IDLE_HOOK_NAME)
 end
 
 HealOther.new
