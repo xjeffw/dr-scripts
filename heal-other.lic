@@ -8,6 +8,7 @@
     ;heal-other <player>          take every fresh wound you can safely take
     ;heal-other <player> scars    take their scars as well
     ;heal-other wait [scars]      wait for patients and heal them as they come
+    ;heal-other wait 30           the same, for at most 30 minutes
 
   TOUCHes the patient, starts a TRANSFER for each wound (one per body part and
   layer, all running at once) and waits until the game reports each of them fully
@@ -23,6 +24,13 @@
     heal_other_room: 6870
     heal_other_patients:
       - Rakava
+
+  With a number of minutes, counted from the start, `wait` exits once they have
+  passed, so it can be a block of t2's training_list. A patient being healed
+  then has the round under way finished (its transfers, then healme) and gets
+  "Done!"; no new round or patient is started. Patients still waiting their
+  turn who whispered "heal" get "Done!" too, so their safe-room goes on to the
+  NPC healer at once instead of waiting for you.
 
   DragonRealms warns "YOU HAVE BEEN IDLE TOO LONG" about nine minutes after a
   character's last command and disconnects it a minute later. So while it waits
@@ -62,6 +70,9 @@ class HealOther
   # to the game: well before the game's idle warning at about nine minutes.
   KEEPALIVE_SECONDS = 300
   KEEPALIVE_COMMAND = 'look'
+  # `wait <minutes>`: once they have passed, how long patients waiting their
+  # turn get to whisper "heal" and start listening before you whisper "Done!".
+  RELEASE_GRACE_SECONDS = 5
 
   # Tries at each dislodged item, then counts the wound as tended.
   MAX_DISLODGES = 2
@@ -98,10 +109,13 @@ class HealOther
       ],
       [
         { name: 'wait', regex: /^wait$/i, description: 'Wait in heal_other_room and heal heal_other_patients as they come' },
-        { name: 'scars', regex: /^scars$/i, optional: true, description: 'Take their scars as well' }
+        { name: 'scars', regex: /^scars$/i, optional: true, description: 'Take their scars as well' },
+        { name: 'minutes', regex: /^\d+$/, optional: true, description: 'Stop waiting after this many minutes' }
       ]
     ]
     args = parse_args(arg_definitions)
+    @minutes = args.minutes&.to_i
+    @deadline = Time.now + (@minutes * 60) if @minutes
     settings = get_settings
     @settings = settings
 
@@ -151,7 +165,8 @@ class HealOther
     DownstreamHook.remove(HOOK_NAME)
   end
 
-  # `wait`: heals the listed patients as they come, until the script is stopped.
+  # `wait`: heals the listed patients as they come, until the script is
+  # stopped or, with a number of minutes, they have passed.
   def wait_for_patients(settings)
     @friends = Array(settings.heal_other_patients).map(&:to_s).reject(&:empty?)
     if @friends.empty?
@@ -166,11 +181,17 @@ class HealOther
     DRCT.walk_to(settings.heal_other_room) if settings.heal_other_room
     start_request_hook
     DRC.wait_for_script_to_complete('healme')
-    echo "Waiting for #{@friends.join(', ')}."
+    echo "Waiting for #{@friends.join(', ')}#{" for at most #{@minutes} minutes" if @deadline}."
 
     loop do
       clear
       note_arrivals
+      if time_up?
+        echo "#{@minutes} minutes are up, no longer waiting for patients."
+        release_waiting_patients
+        break
+      end
+
       name = @queue.shift
       if name
         serve(name)
@@ -178,6 +199,26 @@ class HealOther
         keep_alive
         pause(1)
       end
+    end
+  end
+
+  # @return [Boolean] true once the minutes given to `wait` have passed
+  def time_up?
+    !@deadline.nil? && Time.now >= @deadline
+  end
+
+  # Whispers "Done!" to the patients in the room still waiting their turn
+  # who asked to be healed, so their safe-room goes on to the NPC healer.
+  # safe-room whispers "heal" just after coming in and only then listens for
+  # "Done!", so this first gives them RELEASE_GRACE_SECONDS for both.
+  def release_waiting_patients
+    waiting = @queue.select { |name| DRRoom.pcs.any? { |pc| pc.casecmp?(name) } }
+    return if waiting.empty?
+
+    pause RELEASE_GRACE_SECONDS
+    waiting.select { |name| @asked.include?(name.downcase) }.each do |name|
+      echo "Leaving #{name} to the NPC healers."
+      DRC.bput("whisper #{name} Done!", *WHISPER_RESPONSES)
     end
   end
 
@@ -246,13 +287,15 @@ class HealOther
   end
 
   # Rounds of taking the patient's wounds and healing your own, while a round
-  # takes something. Whispers "Done!" if they asked or anything was taken.
+  # takes something and the time given to `wait` lasts. Whispers "Done!" if
+  # they asked or anything was taken.
   def serve(name)
     @serving = name
     @patient = name
     @tend_tried = []
     took = false
-    MAX_ROUNDS.times do
+    MAX_ROUNDS.times do |round|
+      break if round.positive? && time_up?
       break unless DRRoom.pcs.any? { |pc| pc.casecmp?(name) }
       break unless heal_patient
 
