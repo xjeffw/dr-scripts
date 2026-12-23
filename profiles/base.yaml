@@ -864,6 +864,10 @@ cambrinth_items:
     stored:
 
 # Number of times to charge a cambrinth item with use_auto_mana
+# 0 casts every use_auto_mana spell without cambrinth. To train Arcana in magic-training
+# all the same, give a training_spells entry its own charges beside use_auto_mana: true,
+#   auto_mana_cambrinth: [2, 2]
+# and magic-training charges those and preps the rest of the discerned mana.
 cambrinth_num_charges: 4
 # invoke a specific cambrinth amount -- useful for traders with Avtalia Array
 cambrinth_invoke_exact_amount: false

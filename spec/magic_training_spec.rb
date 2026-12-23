@@ -98,6 +98,83 @@ RSpec.describe MagicTraining do
     end
   end
 
+  describe '#train_magics? with use_auto_mana' do
+    let(:items) { [{ 'name' => 'cambrinth ring', 'cap' => 5, 'stored' => false }] }
+    let(:shield) { { 'abbrev' => 'MAF', 'skill' => 'Warding', 'mana' => 5, 'use_auto_mana' => true, 'auto_mana_cambrinth' => [2, 2] } }
+
+    before do
+      settings.cambrinth_items = items
+      allow(DRCMM).to receive(:update_astral_data) { |data, _settings| data }
+    end
+
+    # As DRCA.check_discern does: it writes the discerned mana into the spell and,
+    # with cambrinth_num_charges 0, empties cambrinth_items.
+    def discern(mana, cambrinth = nil)
+      allow(DRCA).to receive(:check_discern) do |data, given_settings|
+        given_settings.cambrinth_items = []
+        data['mana'] = mana
+        data['cambrinth'] = cambrinth
+        data
+      end
+    end
+
+    def cast_spell
+      cast = nil
+      allow(DRCA).to receive(:cast_spells) { |spells, *_| cast = spells[:spell_name] }
+      magic_training.train_magics?(%w[Warding])
+      cast
+    end
+
+    it 'charges the listed cambrinth and preps the rest of the discerned mana' do
+      discern(17)
+
+      expect(cast_spell).to include('mana' => 13, 'cambrinth' => [2, 2])
+      expect(settings.cambrinth_items).to eq(items)
+    end
+
+    # get_settings may hand back the same spell the next round, whose mana is
+    # the minimum prep.
+    it 'casts the same amounts every round and leaves the settings spell alone' do
+      discern(17)
+      original = shield.dup
+
+      expect(Array.new(3) { cast_spell }).to all(include('mana' => 13, 'cambrinth' => [2, 2]))
+      expect(shield).to eq(original)
+    end
+
+    it 'counts cambrinth the discern already put in towards the total' do
+      discern(5, [[3, 3, 3, 3]])
+
+      expect(cast_spell).to include('mana' => 13, 'cambrinth' => [2, 2])
+    end
+
+    it 'preps at the minimum when the total just covers it and the charges' do
+      discern(9)
+
+      expect(cast_spell).to include('mana' => 5, 'cambrinth' => [2, 2])
+    end
+
+    it 'casts as discerned while the total is too small for the charges' do
+      discern(8)
+
+      expect(cast_spell).to include('mana' => 8, 'cambrinth' => nil)
+    end
+
+    it 'casts as discerned when the spell lists no charges of its own' do
+      shield.delete('auto_mana_cambrinth')
+      discern(4, [[4, 4, 4, 4]])
+
+      expect(cast_spell).to include('mana' => 4, 'cambrinth' => [[4, 4, 4, 4]])
+    end
+
+    it 'ignores the listed charges without use_auto_mana' do
+      shield['use_auto_mana'] = false
+      expect(DRCA).not_to receive(:check_discern)
+
+      expect(cast_spell).to eq(shield)
+    end
+  end
+
   describe '#check_health' do
     let(:trainer) { MagicTraining.allocate }
     let(:healthy) { { 'score' => 0, 'bleeders' => [], 'poisoned' => false, 'diseased' => false } }

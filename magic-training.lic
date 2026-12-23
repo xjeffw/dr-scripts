@@ -96,14 +96,40 @@ class MagicTraining
     skills_to_train.each do |skill|
       echo "Next skill to train: #{skill}"
       before_xp = DRSkill.getxp(skill)
-      DRCA.check_discern(training_spells[skill], settings) if training_spells[skill]['use_auto_mana']
-      DRCA.cast_spells({ spell_name: training_spells[skill] }, settings, force_cambrinth)
+      spell = training_spells[skill]
+      spell = auto_mana_spell(spell, settings) if spell['use_auto_mana']
+      DRCA.cast_spells({ spell_name: spell }, settings, force_cambrinth)
       echo("#{skill} gains: #{DRSkill.getxp(skill) - before_xp}")
       waitrt?
       check_health(settings.health_threshold, settings.saferoom_health_threshold)
     end
 
     return true
+  end
+
+  # A use_auto_mana spell with the mana from its discern. One that lists its own
+  # charges in auto_mana_cambrinth gets those, and preps the rest of the total
+  # itself: training can use cambrinth while cambrinth_num_charges is 0 for every
+  # other script (the discern they share is cached without cambrinth).
+  #
+  # @param spell [Hash] a training_spells entry; left unchanged, as its mana is
+  #   the spell's minimum prep
+  # @param settings [OpenStruct] character settings
+  # @return [Hash] the spell to cast
+  def auto_mana_spell(spell, settings)
+    # With cambrinth_num_charges 0 a new discern empties cambrinth_items.
+    cambrinth_items = settings.cambrinth_items
+    discerned = DRCA.check_discern(spell.dup, settings)
+    charges = Array(spell['auto_mana_cambrinth'])
+    return discerned if charges.empty?
+
+    total = discerned['mana'] + Array(discerned['cambrinth']).flatten.sum
+    prep = total - charges.sum
+    # Too little mana for the charges yet: cast as discerned.
+    return discerned if prep < [spell['mana'].to_i, 1].max
+
+    settings.cambrinth_items = cambrinth_items
+    discerned.merge('mana' => prep, 'cambrinth' => charges)
   end
 
   # Needed when training sorcery as you may experience sorcerous backlash.
