@@ -316,6 +316,21 @@ RSpec.describe Enchant2 do
     end
   end
 
+  describe '#run' do
+    it 'passes the stock and minutes of harvest below on' do
+      trainer = build
+      allow(trainer).to receive(:harvest)
+
+      trainer.run(OpenStruct.new(harvest: 'harvest', below: 'below', stock: '10', minutes: '5'))
+      trainer.run(OpenStruct.new(harvest: 'harvest', below: 'below', stock: '10'))
+      trainer.run(OpenStruct.new(harvest: 'harvest', minutes: '5'))
+
+      expect(trainer).to have_received(:harvest).with(5, 10)
+      expect(trainer).to have_received(:harvest).with(20, 10)
+      expect(trainer).to have_received(:harvest).with(5, nil)
+    end
+  end
+
   describe '#harvest' do
     before do
       DRSkill._set_rank('Enchanting', 200)
@@ -341,6 +356,33 @@ RSpec.describe Enchant2 do
 
       expect(DRC).to receive(:wait_for_script_to_complete).with('sigilharvest', ['Crossing', 'random', 80, 30])
       build.harvest(30)
+    end
+
+    context 'with below' do
+      it 'does not harvest while the bag holds that many of each sigil the recipe takes' do
+        allow(DRC).to receive(:bput).with('time', anything).and_return('It is currently summer and it is early morning.')
+        stock_sigils('abolition' => 10, 'congruence' => 12)
+
+        expect(DRC).not_to receive(:wait_for_script_to_complete)
+        build.harvest(20, 10)
+        expect(messages.last).to eq('Enough sigil-scrolls (10 abolition, 12 congruence); not harvesting.')
+      end
+
+      it 'harvests the sigil that has run low' do
+        allow(DRC).to receive(:bput).with('time', anything).and_return('It is currently summer and it is early morning.')
+        stock_sigils('abolition' => 9, 'congruence' => 12)
+
+        expect(DRC).to receive(:wait_for_script_to_complete).with('sigilharvest', ['Crossing', 'abolition', 75, 20])
+        build.harvest(20, 10)
+      end
+
+      it 'does not harvest other sigils when none the recipe takes grows this season' do
+        allow(DRC).to receive(:bput).with('time', anything).and_return('It is currently fall and it is noon.')
+
+        expect(DRC).not_to receive(:wait_for_script_to_complete)
+        build.harvest(20, 10)
+        expect(messages.last).to include('not harvesting')
+      end
     end
 
     it 'does not start sigilharvest without sigil_harvest_settings' do

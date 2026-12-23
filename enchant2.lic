@@ -10,6 +10,10 @@
   ;enchant2 <count>         make at most <count> items
   ;enchant2 harvest [mins]  ;sigilharvest a sigil the recipe takes, the one you
                             have fewest of that grows near your hometown this season
+  ;enchant2 harvest below <count> [mins]
+                            the same, but only when you have fewer than <count>
+                            of that sigil's scrolls; so a t2 training_list entry
+                            can run it before ;enchant2 to restock only when low
   ;enchant2 reset           clear the failures that stop ;enchant2 (see below)
 
   The recipe by rank (as ;craft enchanting): radiant trinket to 25, flash
@@ -102,6 +106,12 @@ class Enchant2
       { name: 'minutes', regex: /^\d+$/, optional: true, description: 'Minutes to harvest (default enchant2_harvest_minutes).' }
     ],
     [
+      { name: 'harvest', regex: /^harvest$/i, description: 'Harvest a sigil the recipe takes with ;sigilharvest.' },
+      { name: 'below', regex: /^below$/i, description: 'Only when you have too few of its sigil-scrolls:' },
+      { name: 'stock', regex: /^\d+$/, description: 'fewer than this many.' },
+      { name: 'minutes', regex: /^\d+$/, optional: true, description: 'Minutes to harvest (default enchant2_harvest_minutes).' }
+    ],
+    [
       { name: 'reset', regex: /^reset$/i, description: 'Clear the failures that stop ;enchant2.' }
     ],
     [
@@ -122,14 +132,14 @@ class Enchant2
     @buy_sigils = settings.enchant2_buy_sigils != false
   end
 
-  # @param args [OpenStruct] parsed arguments (harvest, minutes, reset, count)
+  # @param args [OpenStruct] parsed arguments (harvest, stock, minutes, reset, count)
   # @return [void]
   def run(args = parse_args(ARG_DEFINITIONS))
     if args.reset
       UserVars.enchant2_failures = 0
       message('Failures cleared.')
     elsif args.harvest
-      harvest((args.minutes || @settings.enchant2_harvest_minutes || 20).to_i)
+      harvest((args.minutes || @settings.enchant2_harvest_minutes || 20).to_i, args.stock&.to_i)
     else
       train((args.count || @settings.enchant2_max_items || 10).to_i)
     end
@@ -166,11 +176,13 @@ class Enchant2
 
   # Runs ;sigilharvest near the hometown for the recipe's sigil you hold
   # fewest of among those this season grows there; any sigil when it grows
-  # none of them.
+  # none of them. With below, does nothing when there are that many scrolls of
+  # each, or when none grows there: other sigils would not restock the recipe.
   #
   # @param minutes [Integer]
+  # @param below [Integer, nil] harvest only with fewer sigil-scrolls than this
   # @return [void]
-  def harvest(minutes)
+  def harvest(minutes, below = nil)
     if @settings.sigil_harvest_settings.nil?
       message('Set sigil_harvest_settings (danger_rooms: []) for ;sigilharvest first.')
       return
@@ -186,11 +198,18 @@ class Enchant2
     end
 
     growing = sigil_names(recipe).uniq.select { |sigil| Array(rooms.dig(sigil, season)).any? }
+    counts = growing.to_h { |name| [name, sigil_count(name)] }
+    if below && counts.values.all? { |count| count >= below }
+      held = counts.map { |name, count| "#{count} #{name}" }.join(', ')
+      message(growing.empty? ? "No sigil #{recipe['name']} takes grows near #{@hometown} in #{season}; not harvesting." : "Enough sigil-scrolls (#{held}); not harvesting.")
+      return
+    end
+
     sigil = if growing.empty?
               message("No sigil #{recipe['name']} takes grows near #{@hometown} in #{season}; harvesting any.")
               'random'
             else
-              growing.min_by { |name| [sigil_count(name), -Array(rooms.dig(name, season)).size] }
+              growing.min_by { |name| [counts[name], -Array(rooms.dig(name, season)).size] }
             end
     precision = (@settings.enchant2_harvest_precision || 75).to_i
     DRC.wait_for_script_to_complete('sigilharvest', [@hometown, sigil, precision, minutes])
