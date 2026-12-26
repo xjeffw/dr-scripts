@@ -41,7 +41,10 @@ RSpec.describe HealOther do
     healer.instance_variable_set(:@queue, [])
     healer.instance_variable_set(:@asked, [])
     healer.instance_variable_set(:@present, [])
+    healer.instance_variable_set(:@resting, [])
+    healer.instance_variable_set(:@visits, {})
     healer.instance_variable_set(:@serving, nil)
+    healer.instance_variable_set(:@hurt, false)
     healer
   end
 
@@ -193,6 +196,28 @@ RSpec.describe HealOther do
       healer = build
       start = Time.now
       allow(Time).to receive(:now).and_return(start, start + HealOther::IDLE_SECONDS)
+      allow(healer).to receive(:pause)
+
+      healer.wait_for_transfers(['chest|external|wound'])
+
+      expect(healer).to have_received(:pause).once
+    end
+  end
+
+  describe '#wait_for_transfers stopping early' do
+    it 'stops once the patient has left the room' do
+      healer = build
+      DRRoom.pcs = ['Xaniste']
+      allow(healer).to receive(:pause) { DRRoom.pcs = [] }
+
+      healer.wait_for_transfers(['chest|external|wound'])
+
+      expect(healer).to have_received(:pause).once
+    end
+
+    it 'stops to heal yourself when your vitality has fallen too low' do
+      healer = build
+      allow(DRStats).to receive(:health).and_return(HealOther::MIN_VITALITY - 1)
       allow(healer).to receive(:pause)
 
       healer.wait_for_transfers(['chest|external|wound'])
@@ -401,6 +426,34 @@ RSpec.describe HealOther do
     end
   end
 
+  describe 'wounds left for a later round' do
+    before { allow(DRCH).to receive(:perceive_health).and_return({ 'wounds' => { 5 => [wound('chest', 5)] } }) }
+
+    def left_for_later?(theirs)
+      allow(DRCH).to receive(:perceive_health_other).and_return({ 'wounds' => { 1 => theirs } })
+      healer = build
+      healer.heal_patient
+      healer.instance_variable_get(:@left_for_later)
+    end
+
+    it 'counts a wound that only your own on that body part keeps you from taking' do
+      expect(left_for_later?([wound('chest', 4)])).to be true
+    end
+
+    it 'does not count a wound that is too bad even once you are healed' do
+      expect(left_for_later?([wound('chest', HealOther::MAX_SEVERITY + 1)])).to be false
+    end
+
+    it 'does not count a scar left without Heal Scars' do
+      expect(left_for_later?([wound('chest', 1, scar: true)])).to be false
+    end
+
+    it 'counts the wounds left because your vitality is low' do
+      allow(DRStats).to receive(:health).and_return(HealOther::MIN_VITALITY - 1)
+      expect(left_for_later?([wound('back', 1)])).to be true
+    end
+  end
+
   describe '#record_request' do
     it 'queues a listed patient who whispers heal' do
       healer = build_waiting
@@ -459,39 +512,198 @@ RSpec.describe HealOther do
     end
   end
 
+  describe '#note_arrivals between rounds' do
+    it 'keeps a resting patient who is still here out of the queue, even when they whisper' do
+      healer = build_waiting
+      healer.instance_variable_set(:@resting, ['Xaniste'])
+      DRRoom.pcs = ['Xaniste']
+
+      healer.note_arrivals
+      healer.record_request(%(Xaniste whispers, "heal"))
+
+      expect(healer.instance_variable_get(:@queue)).to be_empty
+      expect(healer.instance_variable_get(:@asked)).to eq(['xaniste'])
+    end
+
+    it 'ends the visit of a resting patient who left, so they are new when they return' do
+      healer = build_waiting
+      healer.instance_variable_set(:@resting, ['Xaniste'])
+      healer.instance_variable_get(:@visits)['xaniste'] = HealOther::Visit.new(2, true, ['chest'])
+      DRRoom.pcs = []
+
+      healer.note_arrivals
+      expect(healer.instance_variable_get(:@visits)).to be_empty
+
+      DRRoom.pcs = ['Xaniste']
+      healer.note_arrivals
+      expect(healer.instance_variable_get(:@queue)).to eq(['Xaniste'])
+    end
+  end
+
+  # healme as a script handle; Script.running lists it until it is killed or
+  # finishes.
+  describe '#heal_self' do
+    let(:running) { [] }
+    let(:healme) do
+      double('healme', name: 'healme').tap { |script| allow(script).to receive(:kill) { running.delete(script) } }
+    end
+
+    let(:healer) do
+      build_waiting.tap do |healer|
+        healer.instance_variable_set(:@hurt, true)
+        healer.instance_variable_set(:@resting, ['Rakava'])
+        allow(healer).to receive(:start_script).with('healme') { running << healme && healme }
+        allow(healer).to receive_messages(waitrt?: nil, checkprep: 'None')
+      end
+    end
+
+    before do
+      allow(Script).to receive(:running) { running }
+      DRRoom.pcs = ['Rakava']
+      healer.instance_variable_set(:@present, ['Rakava'])
+    end
+
+    # Runs the block at each poll with its number; healme finishes at the 5th.
+    def poll
+      polls = 0
+      allow(healer).to receive(:pause) do
+        polls += 1
+        yield polls
+        running.clear if polls == 5
+      end
+    end
+
+    it 'lets healme finish when nobody new comes, then readies the resting patients' do
+      poll { |_| nil }
+
+      healer.heal_self
+
+      expect(healme).not_to have_received(:kill)
+      expect(healer.instance_variable_get(:@hurt)).to be false
+      expect(healer.instance_variable_get(:@queue)).to eq(['Rakava'])
+      expect(healer.instance_variable_get(:@resting)).to be_empty
+    end
+
+    it 'stops healme at once when a patient comes in, and still has you to heal' do
+      poll { |n| DRRoom.pcs = %w[Rakava Xaniste] if n == 2 }
+
+      healer.heal_self
+
+      expect(healme).to have_received(:kill).once
+      expect(healer).to have_received(:pause).with(HealOther::HEALME_POLL_SECONDS).twice
+      expect(healer.instance_variable_get(:@hurt)).to be true
+      expect(healer.instance_variable_get(:@queue)).to eq(['Xaniste'])
+      expect(healer.instance_variable_get(:@resting)).to eq(['Rakava'])
+    end
+
+    it 'does not stop for characters who are not in heal_other_patients' do
+      poll { |n| DRRoom.pcs = %w[Rakava Bob] if n == 2 }
+
+      healer.heal_self
+
+      expect(healme).not_to have_received(:kill)
+    end
+
+    it 'goes on healing while your vitality is too low to take wounds' do
+      health = 40
+      allow(DRStats).to receive(:health) { health }
+      poll do |n|
+        DRRoom.pcs = %w[Rakava Xaniste]
+        health = HealOther::MIN_VITALITY if n == 4
+      end
+
+      healer.heal_self
+
+      expect(healme).to have_received(:kill).once
+      expect(healer).to have_received(:pause).with(HealOther::HEALME_POLL_SECONDS).exactly(4).times
+    end
+
+    it 'does not stop for a new patient once the time is up' do
+      healer.instance_variable_set(:@deadline, Time.now - 1)
+      poll { |_| DRRoom.pcs = %w[Rakava Xaniste] }
+
+      healer.heal_self
+
+      expect(healme).not_to have_received(:kill)
+    end
+
+    it 'releases the spell healme was preparing' do
+      allow(healer).to receive(:checkprep).and_return('Heal Wounds')
+      allow(DRC).to receive(:bput).and_return('You let your concentration lapse')
+      poll { |_| DRRoom.pcs = %w[Rakava Xaniste] }
+
+      healer.heal_self
+
+      expect(DRC).to have_received(:bput).with('release spell', any_args).once
+    end
+
+    it 'does not hang when healme cannot be started' do
+      allow(healer).to receive(:start_script).and_return(nil)
+
+      healer.heal_self
+
+      expect(healer.instance_variable_get(:@hurt)).to be false
+    end
+  end
+
   describe '#serve' do
     before do
       DRRoom.pcs = ['Xaniste']
-      allow(DRC).to receive(:wait_for_script_to_complete)
       allow(DRC).to receive(:bput).and_return('You whisper')
     end
 
-    it 'heals yourself after each round that took something, then whispers Done!' do
-      healer = build_waiting
-      allow(healer).to receive(:heal_patient).and_return(true, false)
-
+    # One round with Xaniste, in which heal_patient returns took.
+    def serve(healer, took)
+      allow(healer).to receive(:heal_patient).and_return(took)
       healer.serve('Xaniste')
-
-      expect(healer).to have_received(:heal_patient).twice
-      expect(DRC).to have_received(:wait_for_script_to_complete).with('healme').once
-      expect(DRC).to have_received(:bput).with('whisper Xaniste Done!', any_args)
-      expect(healer.instance_variable_get(:@serving)).to be_nil
     end
 
-    it 'stops after MAX_ROUNDS' do
+    it 'has a patient it took wounds from wait for healme before their next round' do
       healer = build_waiting
-      allow(healer).to receive(:heal_patient).and_return(true)
 
-      healer.serve('Xaniste')
+      serve(healer, true)
 
-      expect(healer).to have_received(:heal_patient).exactly(HealOther::MAX_ROUNDS).times
+      expect(healer.instance_variable_get(:@resting)).to eq(['Xaniste'])
+      expect(healer.instance_variable_get(:@hurt)).to be true
+      expect(healer.instance_variable_get(:@serving)).to be_nil
+      expect(DRC).not_to have_received(:bput)
+    end
+
+    it 'whispers Done! once a round takes nothing after one that did' do
+      healer = build_waiting
+      serve(healer, true)
+      healer.instance_variable_set(:@hurt, false)
+      healer.instance_variable_get(:@resting).clear
+
+      serve(healer, false)
+
+      expect(DRC).to have_received(:bput).with('whisper Xaniste Done!', any_args).once
+      expect(healer.instance_variable_get(:@resting)).to be_empty
+      expect(healer.instance_variable_get(:@visits)).to be_empty
+    end
+
+    it 'has a patient wait for healme when only your own wounds kept you from theirs' do
+      healer = build_waiting
+      healer.instance_variable_set(:@hurt, true)
+      healer.instance_variable_set(:@left_for_later, true)
+
+      serve(healer, false)
+
+      expect(healer.instance_variable_get(:@resting)).to eq(['Xaniste'])
+    end
+
+    it 'ends the visit after MAX_ROUNDS' do
+      healer = build_waiting
+      healer.instance_variable_get(:@visits)['xaniste'] = HealOther::Visit.new(HealOther::MAX_ROUNDS - 1, true, [])
+
+      serve(healer, true)
+
+      expect(healer.instance_variable_get(:@resting)).to be_empty
+      expect(DRC).to have_received(:bput).with('whisper Xaniste Done!', any_args)
     end
 
     it 'says nothing to a patient who did not ask and had nothing to take' do
-      healer = build_waiting
-      allow(healer).to receive(:heal_patient).and_return(false)
-
-      healer.serve('Xaniste')
+      serve(build_waiting, false)
 
       expect(DRC).not_to have_received(:bput)
     end
@@ -499,22 +711,133 @@ RSpec.describe HealOther do
     it 'whispers Done! to a patient who asked, even with nothing to take' do
       healer = build_waiting
       healer.instance_variable_get(:@asked) << 'xaniste'
-      allow(healer).to receive(:heal_patient).and_return(false)
 
-      healer.serve('Xaniste')
+      serve(healer, false)
 
       expect(DRC).to have_received(:bput).with('whisper Xaniste Done!', any_args)
       expect(healer.instance_variable_get(:@asked)).to be_empty
     end
 
-    it 'does not touch a patient who has left' do
+    it 'neither touches a patient who has left nor waits for them' do
       healer = build_waiting
       DRRoom.pcs = []
-      allow(healer).to receive(:heal_patient)
+      healer.instance_variable_set(:@hurt, true)
+      healer.instance_variable_set(:@left_for_later, true)
 
-      healer.serve('Xaniste')
+      serve(healer, true)
 
       expect(healer).not_to have_received(:heal_patient)
+      expect(healer.instance_variable_get(:@resting)).to be_empty
+    end
+  end
+
+  describe '#release_waiting_patients' do
+    it 'whispers Done! to those who had wounds taken or asked, and to nobody else' do
+      healer = build_waiting
+      healer.instance_variable_set(:@friends, %w[Rakava Xaniste Mystilai])
+      healer.instance_variable_set(:@resting, ['Rakava'])
+      healer.instance_variable_get(:@visits)['rakava'] = HealOther::Visit.new(1, true, [])
+      healer.instance_variable_set(:@queue, %w[Xaniste Mystilai])
+      DRRoom.pcs = %w[Rakava Xaniste Mystilai]
+      whispers = []
+      allow(DRC).to receive(:bput) { |command, *_| whispers << command }
+      # Xaniste whispers "heal" during the grace period.
+      allow(healer).to receive(:pause) { healer.record_request(%(Xaniste whispers, "heal")) }
+
+      healer.release_waiting_patients
+
+      expect(whispers).to eq(['whisper Rakava Done!', 'whisper Xaniste Done!'])
+      expect(healer.instance_variable_get(:@queue)).to be_empty
+      expect(healer.instance_variable_get(:@resting)).to be_empty
+    end
+  end
+
+  # The whole `wait` loop, with the rounds and healme scripted.
+  describe '#wait_for_patients' do
+    let(:log) { [] }
+    let(:running) { [] }
+    let(:healme) do
+      double('healme', name: 'healme').tap do |script|
+        allow(script).to receive(:kill) do
+          log << 'kill healme'
+          running.delete(script)
+        end
+      end
+    end
+
+    before do
+      allow(Script).to receive(:running) { running }
+      allow(DownstreamHook).to receive(:add)
+      DRRoom.pcs = []
+    end
+
+    # Runs the loop for the given number of pauses; the block sees each one's
+    # number. healme finishes after polls_to_heal of them. wounds is how many
+    # rounds of wounds each patient has.
+    def run_loop(pauses:, polls_to_heal:, wounds:)
+      healer = build
+      healer.instance_variable_set(:@minutes, 30)
+      start = Time.now
+      healer.instance_variable_set(:@deadline, start + 1800)
+      count = 0
+      left = 0
+      allow(healer).to receive_messages(waitrt?: nil, checkprep: 'None', keep_alive: nil)
+      allow(healer).to receive(:start_script) do
+        log << 'healme'
+        left = polls_to_heal
+        running << healme
+        healme
+      end
+      allow(healer).to receive(:heal_patient) do
+        patient = healer.instance_variable_get(:@patient)
+        log << "round #{patient}"
+        (wounds[patient] -= 1) >= 0
+      end
+      allow(healer).to receive(:pause) do
+        count += 1
+        yield count
+        left -= 1
+        if running.any? && left <= 0
+          log << 'healme done'
+          running.clear
+        end
+        allow(Time).to receive(:now).and_return(start + 1800) if count == pauses
+      end
+      allow(DRC).to receive(:bput) { |command, *_| log << command }
+      healer.wait_for_patients(OpenStruct.new(heal_other_patients: %w[Rakava Xaniste], heal_other_room: nil))
+    end
+
+    it 'takes the wounds of a patient who comes while healme runs, then heals itself and goes on with both' do
+      run_loop(pauses: 30, polls_to_heal: 4, wounds: { 'Rakava' => 1, 'Xaniste' => 1 }) do |n|
+        DRRoom.pcs = ['Rakava'] if n == 6
+        DRRoom.pcs = %w[Rakava Xaniste] if n == 8
+      end
+
+      expect(log).to eq(
+        [
+          'healme', 'healme done',
+          'round Rakava', 'healme', 'kill healme',
+          'round Xaniste', 'healme', 'healme done',
+          'round Rakava', 'whisper Rakava Done!',
+          'round Xaniste', 'whisper Xaniste Done!'
+        ]
+      )
+    end
+
+    it 'stops the healme it starts with for a patient too' do
+      run_loop(pauses: 20, polls_to_heal: 4, wounds: { 'Rakava' => 0 }) do |n|
+        DRRoom.pcs = ['Rakava'] if n == 2
+      end
+
+      expect(log).to eq(['healme', 'kill healme', 'round Rakava', 'healme', 'healme done'])
+    end
+
+    it 'finishes healme when the time runs out under it, then lets the patient go' do
+      run_loop(pauses: 7, polls_to_heal: 5, wounds: { 'Rakava' => 3 }) do |n|
+        DRRoom.pcs = ['Rakava'] if n == 5
+      end
+
+      expect(log).to eq(['healme', 'healme done', 'round Rakava', 'healme', 'healme done', 'whisper Rakava Done!'])
     end
   end
 end
